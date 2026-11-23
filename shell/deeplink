@@ -1,0 +1,17 @@
+#!/bin/sh
+
+case "${1-}" in
+    ""|-h|--help) ;;
+    *)
+        echo "********* Wait for device connect ..."
+        adb wait-for-device || {
+            adb_exit_code=$?
+            echo "[ERROR] ADB wait-for-device failed with exit code $adb_exit_code." >&2
+            exit "$adb_exit_code"
+        }
+        echo "[OK] ADB device connected."
+        ;;
+esac
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd) || exit $?
+exec python "$script_dir/../script/base/open.py" -d "$@"

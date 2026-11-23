@@ -1,16 +1,46 @@
 #!/usr/bin/python
 # coding: UTF-8
 import getopt
+import json
+import shlex
 import subprocess
 import sys
 import os
 
 import urllib.parse
+import urllib.error
+import urllib.request
 
 OPEN_FOLDER = False
 OPEN_GOOGLE_PLAY = False
 OPEN_NON_ORGANIC = False
 OPEN_MARKET = False
+
+MODE_HELP = {
+    "-d": (
+        "[-d] --adid <设备广告 ID> <包名> <深度链接>",
+        "  -d          测试 Google Ads 延迟深度链接（默认模式）",
+        "  --adid ID   指定测试设备的 Android 广告 ID",
+    ),
+    "-f": ("-f [目录]", "  -f          打开目录，默认使用当前目录"),
+    "-g": (
+        "-g [-n] <包名>",
+        "  -g          打开 Google Play 应用详情页",
+        "  -n          与 -g 搭配，附加非自然安装引荐参数",
+    ),
+    "-m": ("-m <包名>", "  -m          通过 market:// 打开应用详情页"),
+}
+
+
+def print_help(mode=None, *, file=None):
+    modes = (MODE_HELP[mode],) if mode else MODE_HELP.values()
+    lines = ["用法:"]
+    lines.extend(f"  python script/base/open.py {usage}" for usage, *_ in modes)
+    lines.extend(("", "选项:"))
+    for _, *options in modes:
+        lines.extend(options)
+    lines.append("  -h, --help  显示此帮助")
+    print("\n".join(lines), file=file)
 
 def open_folder(args):
     path = None
@@ -26,7 +56,7 @@ def open_google_play(args):
         package_name = args[0]
         open_google_play_adb(package_name, OPEN_NON_ORGANIC)
     else:
-        print("[Logging...] 缺少包名信息")
+        print_help("-g", file=sys.stderr)
 def open_google_play_adb(pkgname, nonOrganic):
     if pkgname != None and len(pkgname) > 0:
         if nonOrganic:
@@ -56,12 +86,123 @@ def open_market(args):
         cmdlist = ['adb','shell','am', 'start','-a', 'android.intent.action.VIEW', '-d', url]
         subprocess.call(cmdlist)
     else:
-        print("[Logging...] 缺少包名信息")
+        print_help("-m", file=sys.stderr)
+
+def open_deep_link(args, ad_id):
+    if len(args) != 2 or not all(arg.strip() for arg in args):
+        print("[失败] 检查参数：需要包名和深度链接。", file=sys.stderr)
+        print_help("-d", file=sys.stderr)
+        return 2
+    if not ad_id or not ad_id.strip():
+        print("[失败] 检查参数：请通过 --adid 传入测试设备的 Android 广告 ID。", file=sys.stderr)
+        print_help("-d", file=sys.stderr)
+        return 2
+
+    package_name, deep_link = args
+    print("[成功] 检查参数。", flush=True)
+    package_arg = shlex.quote(package_name)
+    step = "解析启动器 Activity"
+    try:
+        resolve_command = (
+            "cmd package resolve-activity --brief --user current "
+            f"-a android.intent.action.MAIN -c android.intent.category.LAUNCHER -p {package_arg}"
+        )
+        resolved = subprocess.run(
+            ["adb", "shell", resolve_command], check=True, stdout=subprocess.PIPE, text=True,
+        )
+        component = next(
+            (line.strip() for line in reversed(resolved.stdout.splitlines())
+             if line.strip().startswith(f"{package_name}/")),
+            None,
+        )
+        if component is None:
+            print(f"[失败] {step}：未找到 {package_name} 的启动入口。", file=sys.stderr, flush=True)
+            step = "检查当前 Android 用户下的应用安装状态"
+            installed = subprocess.run(
+                ["adb", "shell", f"pm path --user current {package_arg}"],
+                stdout=subprocess.PIPE, text=True,
+            )
+            if any(line.startswith("package:") for line in installed.stdout.splitlines()):
+                print(f"[成功] {step}：{package_name} 已安装。", flush=True)
+            else:
+                print(f"[失败] {step}：找不到 {package_name}，请核对 applicationId。", file=sys.stderr, flush=True)
+            return 1
+        print(f"[成功] {step}：{component}", flush=True)
+    except FileNotFoundError:
+        print(f"[失败] {step}：找不到 adb，请将 Android SDK platform-tools 加入 PATH。", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as error:
+        print(f"[失败] {step}：ADB 退出码 {error.returncode}。", file=sys.stderr)
+        return error.returncode
+
+    endpoint = "https://www.googleadservices.com/pagead/conversion/app/deeplink"
+    query = {"rdid": ad_id.strip(), "id_type": "adid", "bundleid": package_name, "ddl_test": "1"}
+    step = "登记测试链接"
+    try:
+        # 先登记测试链接，再查询服务端当前返回的链接。
+        register_query = urllib.parse.urlencode(dict(query, deeplink=deep_link))
+        with urllib.request.urlopen(f"{endpoint}?{register_query}", timeout=15):
+            pass
+        print(f"[成功] Google Ads {step}。", flush=True)
+        step = "回查测试链接"
+        with urllib.request.urlopen(f"{endpoint}?{urllib.parse.urlencode(query)}", timeout=15) as response:
+            result = json.load(response)
+        if not isinstance(result, dict) or result.get("deeplink") != deep_link:
+            print(f"[失败] Google Ads {step}：返回的深度链接与输入不一致。", file=sys.stderr)
+            return 1
+        print(f"[成功] Google Ads {step}：返回的链接与输入一致。", flush=True)
+    except urllib.error.HTTPError as error:
+        print(f"[失败] Google Ads {step}（HTTP {error.code}）。", file=sys.stderr)
+        return 1
+    except urllib.error.URLError as error:
+        reason = str(error.reason).replace(query["rdid"], "<广告 ID>").replace(deep_link, "<深度链接>")
+        print(f"[失败] Google Ads {step}：无法连接 www.googleadservices.com（{reason}）。", file=sys.stderr)
+        return 1
+    except TimeoutError:
+        print(f"[失败] Google Ads {step}：请求超时。", file=sys.stderr)
+        return 1
+    except ValueError:
+        print(f"[失败] Google Ads {step}：响应格式无效。", file=sys.stderr)
+        return 1
+    except OSError as error:
+        print(f"[失败] Google Ads {step}（{type(error).__name__}）。", file=sys.stderr)
+        return 1
+
+    try:
+        # 通过启动器入口启动应用，交给 Firebase Analytics SDK 从服务端获取链接。
+        for step, command in (
+            ("开启延迟深度链接测试模式", f"setprop debug.deferred.deeplink {package_arg}"),
+            ("开启 Firebase Analytics 调试模式", f"setprop debug.firebase.analytics.app {package_arg}"),
+            (
+                "启动应用",
+                "am start -W --user current -a android.intent.action.MAIN "
+                f"-c android.intent.category.LAUNCHER -n {shlex.quote(component)}",
+            ),
+        ):
+            subprocess.run(["adb", "shell", command], check=True)
+            print(f"[成功] {step}。", flush=True)
+    except FileNotFoundError:
+        print(f"[失败] {step}：找不到 adb，请将 Android SDK platform-tools 加入 PATH。", file=sys.stderr)
+        return 1
+    except subprocess.CalledProcessError as error:
+        print(f"[失败] {step}：ADB 退出码 {error.returncode}。", file=sys.stderr)
+        return error.returncode
+    return 0
+
 
 if __name__ == "__main__":
-    opts, args = getopt.getopt(sys.argv[1:], "fgnm")
+    opts, args = getopt.getopt(sys.argv[1:], "hdfgnm", ["help", "adid="])
+    ad_id = None
+    explicit_deep_link = False
+    show_help = False
     for op, value in opts:
-        if (op == "-f"):
+        if op in ("-h", "--help"):
+            show_help = True
+        elif op == "-d":
+            explicit_deep_link = True
+        elif op == "--adid":
+            ad_id = value
+        elif (op == "-f"):
             OPEN_FOLDER = True
         elif (op == '-g'):
             OPEN_GOOGLE_PLAY = True
@@ -71,9 +212,23 @@ if __name__ == "__main__":
             OPEN_MARKET = True
         else:
             OPEN_FOLDER = True
-    if OPEN_FOLDER:
+    mode = next(
+        (option for option, enabled in (
+            ("-d", explicit_deep_link),
+            ("-f", OPEN_FOLDER),
+            ("-m", OPEN_MARKET),
+            ("-g", OPEN_GOOGLE_PLAY),
+        ) if enabled),
+        None,
+    )
+    if show_help:
+        print_help(mode or ("-g" if OPEN_NON_ORGANIC else None))
+        sys.exit(0)
+    if mode == "-f":
         open_folder(args)
-    elif OPEN_MARKET:
+    elif mode == "-m":
         open_market(args)
-    elif OPEN_GOOGLE_PLAY:
+    elif mode == "-g":
         open_google_play(args)
+    else:
+        sys.exit(open_deep_link(args, ad_id))
