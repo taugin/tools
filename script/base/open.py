@@ -18,9 +18,10 @@ OPEN_MARKET = False
 
 MODE_HELP = {
     "-d": (
-        "[-d] --adid <设备广告 ID> <包名> <深度链接>",
+        "[-d] [--deeplink] --adid <设备广告 ID> <包名> <深度链接>",
         "  -d          测试 Google Ads 延迟深度链接（默认模式）",
         "  --adid ID   指定测试设备的 Android 广告 ID",
+        "  --deeplink  注册并回查成功后，通过深度链接启动应用",
     ),
     "-f": ("-f [目录]", "  -f          打开目录，默认使用当前目录"),
     "-g": (
@@ -88,17 +89,17 @@ def open_market(args):
     else:
         print_help("-m", file=sys.stderr)
 
-def open_deep_link(args, ad_id):
+def open_deep_link(args, ad_id, direct=False):
     if len(args) != 2 or not all(arg.strip() for arg in args):
         print("[失败] 检查参数：需要包名和深度链接。", file=sys.stderr)
         print_help("-d", file=sys.stderr)
         return 2
+    package_name, deep_link = args
     if not ad_id or not ad_id.strip():
         print("[失败] 检查参数：请通过 --adid 传入测试设备的 Android 广告 ID。", file=sys.stderr)
         print_help("-d", file=sys.stderr)
         return 2
 
-    package_name, deep_link = args
     print("[成功] 检查参数。", flush=True)
     package_arg = shlex.quote(package_name)
     step = "解析启动器 Activity"
@@ -169,15 +170,20 @@ def open_deep_link(args, ad_id):
         return 1
 
     try:
-        # 通过启动器入口启动应用，交给 Firebase Analytics SDK 从服务端获取链接。
+        if direct:
+            launch_command = (
+                "am start -W --user current -a android.intent.action.VIEW "
+                f"-c android.intent.category.BROWSABLE -d {shlex.quote(deep_link)} -p {package_arg}"
+            )
+        else:
+            launch_command = (
+                "am start -W --user current -a android.intent.action.MAIN "
+                f"-c android.intent.category.LAUNCHER -n {shlex.quote(component)}"
+            )
         for step, command in (
             ("开启延迟深度链接测试模式", f"setprop debug.deferred.deeplink {package_arg}"),
             ("开启 Firebase Analytics 调试模式", f"setprop debug.firebase.analytics.app {package_arg}"),
-            (
-                "启动应用",
-                "am start -W --user current -a android.intent.action.MAIN "
-                f"-c android.intent.category.LAUNCHER -n {shlex.quote(component)}",
-            ),
+            ("启动应用", launch_command),
         ):
             subprocess.run(["adb", "shell", command], check=True)
             print(f"[成功] {step}。", flush=True)
@@ -191,8 +197,9 @@ def open_deep_link(args, ad_id):
 
 
 if __name__ == "__main__":
-    opts, args = getopt.getopt(sys.argv[1:], "hdfgnm", ["help", "adid="])
+    opts, args = getopt.getopt(sys.argv[1:], "hdfgnm", ["help", "adid=", "deeplink"])
     ad_id = None
+    direct_deep_link = False
     explicit_deep_link = False
     show_help = False
     for op, value in opts:
@@ -200,6 +207,8 @@ if __name__ == "__main__":
             show_help = True
         elif op == "-d":
             explicit_deep_link = True
+        elif op == "--deeplink":
+            direct_deep_link = True
         elif op == "--adid":
             ad_id = value
         elif (op == "-f"):
@@ -231,4 +240,4 @@ if __name__ == "__main__":
     elif mode == "-g":
         open_google_play(args)
     else:
-        sys.exit(open_deep_link(args, ad_id))
+        sys.exit(open_deep_link(args, ad_id, direct=direct_deep_link))
