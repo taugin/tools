@@ -1,0 +1,36 @@
+get_top_activity() {
+    local activity_dump component
+    activity_dump=$(adb "$@" shell dumpsys activity activities) || return 1
+    component=$(printf '%s\n' "$activity_dump" | awk '
+        /^[ ]*ResumedActivity[ ]*[:=]/    { priority = 1 }
+        /^[ ]*topResumedActivity[ ]*[:=]/ { priority = 2 }
+        /^[ ]*mResumedActivity[ ]*[:=]/   { priority = 3 }
+        priority {
+            sub(/^[^:=]*[:=][ ]*/, "")
+            if (sub(/^ActivityRecord\{[^[:space:]]+[ ]+u[0-9]+[ ]+/, "") &&
+                match($0, /^[[:alnum:]_.]+\/[[:alnum:]_.$]+[[:space:]}]/)) {
+                activity = substr($0, 1, RLENGTH - 1)
+                if (!(priority in components)) {
+                    components[priority] = activity
+                } else if (components[priority] != activity) {
+                    ambiguous[priority] = 1
+                }
+            }
+            priority = 0
+        }
+        END {
+            for (i = 1; i <= 3; i++) {
+                if (ambiguous[i]) exit 1
+                if (i in components) {
+                    print components[i]
+                    exit 0
+                }
+            }
+            exit 1
+        }
+    ') || {
+        echo "[Logging...] Cannot determine the foreground activity." >&2
+        return 1
+    }
+    printf '%s\n' "$component"
+}

@@ -1,3 +1,5 @@
+. "$(dirname "$0")/top-activity" || exit $?
+
 echo [Logging...] 执行脚本参数 ：[$*]
 
 FLAG=""
@@ -31,6 +33,7 @@ do
 done
 
 PACKAGE_NAME="$1"
+SHOW_TOP_ACTIVITY_ALWAYS=false
 echo [Logging...] PACKAGE_NAME : [$PACKAGE_NAME] LOOP : [$LOOP]
 echo [Logging...] 等待设备连接 : [...]
 adb $FLAG wait-for-device
@@ -38,21 +41,18 @@ echo [Logging...] 设备已经连接...
 USER_NAME=""
 if [ "$PACKAGE_NAME" == "" ];then
     #获取顶层Activity包名
-    TOP_ACTIVITY=$(adb.exe $FLAG shell dumpsys activity top | grep "ACTIVITY" | tail -1)
-    #echo $TOP_ACTIVITY
-    COMPONENT_NAME=$(echo $TOP_ACTIVITY | awk -F" " {'print $2'})
-    PACKAGE_NAME=$(echo $COMPONENT_NAME | awk -F"/" {'print $1'})
-    ACTIVITY_NAME=$(echo $COMPONENT_NAME | awk -F"/" {'print $2'})
-    ACTIVITY_NAME=$(echo $ACTIVITY_NAME | awk -F"}" {'print $1'})
+    COMPONENT_NAME=$(get_top_activity $FLAG) || exit $?
+    PACKAGE_NAME=${COMPONENT_NAME%%/*}
+    ACTIVITY_NAME=${COMPONENT_NAME#*/}
     #echo $PACKAGE_NAME
     #获取顶层Activity用户名
-    USER_NAME_ARRAY=($(adb $FLAG shell ps -A | grep $PACKAGE_NAME | awk {'print $1'}))
+    USER_NAME_ARRAY=($(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package { print $1; exit }'))
     USER_NAME=${USER_NAME_ARRAY[0]}
     #echo $USER_NAME
 	echo [Logging...] Top Package : [$PACKAGE_NAME]
     echo [Logging...] TopActivity : [$ACTIVITY_NAME]
 else
-    USER_NAME=$(adb $FLAG shell ps -A | grep $PACKAGE_NAME | head -1 | awk {'print $1'})
+    USER_NAME=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package { print $1; exit }')
 fi
 echo [Logging...] $USER_NAME      $PACKAGE_NAME
 echo
@@ -61,17 +61,14 @@ if [ "$USER_NAME" == "" ];then
     echo [Logging...] [$PACKAGE_NAME] 未运行
     exit
 fi
-SHOW_TOP_ACTIVITY_ALWAYS=false
 
 while true
 do
-    adb.exe $FLAG wait-for-device
-    if [ SHOW_TOP_ACTIVITY_ALWAYS == true ];then
-        TOP_ACTIVITY=$(adb $FLAG shell dumpsys activity top | grep "ACTIVITY" | tail -1)
-        COMPONENT_NAME=$(echo $TOP_ACTIVITY | awk -F" " {'print $2'})
-        PACKAGE_NAME=$(echo $COMPONENT_NAME | awk -F"/" {'print $1'})
-        ACTIVITY_NAME=$(echo $COMPONENT_NAME | awk -F"/" {'print $2'})
-        ACTIVITY_NAME=$(echo $ACTIVITY_NAME | awk -F"}" {'print $1'})
+    adb $FLAG wait-for-device
+    if [ "$SHOW_TOP_ACTIVITY_ALWAYS" = true ];then
+        COMPONENT_NAME=$(get_top_activity $FLAG) || exit $?
+        PACKAGE_NAME=${COMPONENT_NAME%%/*}
+        ACTIVITY_NAME=${COMPONENT_NAME#*/}
         echo "--------------------------------------------------------------"
         echo [Logging...] Top Package : [$PACKAGE_NAME]
         echo [Logging...] TopActivity : [$ACTIVITY_NAME]

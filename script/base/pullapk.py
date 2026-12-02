@@ -91,8 +91,11 @@ def getpackage():
     command = [Common.ADB, *device_args, "shell", "dumpsys", "activity", "activities"]
     package, activity = None, None
     try:
-        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                encoding="utf-8", errors="replace", timeout=10, check=True)
+        result = subprocess.run(
+            command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE, encoding="utf-8", errors="replace",
+            timeout=10, check=True,
+        )
         package, activity = parse_foreground_activity(result.stdout)
     except subprocess.CalledProcessError as error:
         Log.out("[Logging...] 读取前台应用失败：%s" % (error.stderr.strip() or error))
@@ -345,5 +348,5 @@ def pullapk():
 try:
     pullapk()
 except KeyboardInterrupt:
-    print()
+    print(file=sys.stderr)
     sys.exit(130)

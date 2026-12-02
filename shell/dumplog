@@ -1,3 +1,5 @@
+. "$(dirname "$0")/top-activity" || exit $?
+
 echo [Logging...] 执行脚本参数 ：[$*]
 echo [Logging...] 等待设备连接 : [...]
 
@@ -13,21 +15,18 @@ if [ "$FLAG" == "" ] && [ $device_count -gt 1 ]; then
 	FLAG="-d"
 fi
 
+
 adb $FLAG wait-for-device
 if [ $# -le 0 ];then
 	#获取顶层Activity包名
-	TOP_ACTIVITY=$(adb $FLAG shell dumpsys activity top | grep "ACTIVITY" | tail -1)
-	#echo $TOP_ACTIVITY
-	COMPONENT_NAME=$(echo $TOP_ACTIVITY | awk -F" " {'print $2'})
-	PACKAGE_NAME=$(echo $COMPONENT_NAME | awk -F"/" {'print $1'})
-	ACTIVITY_NAME=$(echo $COMPONENT_NAME | awk -F"/" {'print $2'})
-	ACTIVITY_NAME=$(echo $ACTIVITY_NAME | awk -F"}" {'print $1'})
+	COMPONENT_NAME=$(get_top_activity $FLAG) || exit $?
+	PACKAGE_NAME=${COMPONENT_NAME%%/*}
 else
 	PACKAGE_NAME=$1
 fi
 #echo $PACKAGE_NAME
 #获取顶层Activity用户名
-USER_NAME_ARRAY=($(adb $FLAG shell ps -A | grep $PACKAGE_NAME | awk {'print $1,$2'}))
+USER_NAME_ARRAY=($(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package { print $1, $2; exit }'))
 USER_NAME=${USER_NAME_ARRAY[0]}
 PID=${USER_NAME_ARRAY[1]}
 #echo "pid = " $PID

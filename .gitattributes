@@ -1,0 +1,3 @@
+/shell/dumplog text eol=lf
+/shell/dumppid text eol=lf
+/shell/top-activity text eol=lf
