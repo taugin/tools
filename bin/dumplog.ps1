@@ -1,6 +1,6 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string] $PackageName
+    [string] $PackageName,
+    [switch] $FollowTop
 )
 
 function Get-AppLabel {
@@ -41,7 +41,8 @@ function Get-AppLabel {
 
 function Write-DumpLogHeader {
     $displayPid = if ($activePid) { $activePid } else { 'waiting' }
-    [Console]::Write("${escape}7${escape}[1;1H${escape}[38;5;252;48;5;236m${escape}[2K${escape}[?7lPID: $displayPid | App: $appLabel | Package: $PackageName${escape}[0m${escape}[?7h${escape}8")
+    $displayPackage = if ($PackageName) { $PackageName } else { 'waiting for foreground' }
+    [Console]::Write("${escape}7${escape}[1;1H${escape}[38;5;252;48;5;236m${escape}[2K${escape}[?7lPID: $displayPid | App: $appLabel | Package: $displayPackage${escape}[0m${escape}[?7h${escape}8")
 }
 
 function Write-FilterRow {
@@ -54,8 +55,14 @@ function Reset-DumpLogLayout {
     Write-FilterRow
 }
 
+if (!$PackageName -and !$FollowTop) {
+    throw 'Specify a package name or use -FollowTop.'
+}
+
+$appLabels = @{}
+$appLabel = 'Unknown'
+$topActivityScript = Join-Path $PSScriptRoot 'top-activity.ps1'
 $adbPath = (Get-Command adb.exe -CommandType Application -ErrorAction Stop).Source
-$processPattern = '^\s*\S+\s+(\d+)\s+.*\s' + [regex]::Escape($PackageName) + '\s*$'
 $logcat = $null
 $activePid = ''
 $reportedPid = $null
@@ -89,7 +96,7 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
         }
     }
     if ($headerEnabled) {
-        $appLabel = Get-AppLabel
+        if ($PackageName) { $appLabel = Get-AppLabel }
         $terminalRows = [Console]::WindowHeight
         Reset-DumpLogLayout
     }
@@ -105,15 +112,31 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
                 }
             }
 
-            $appPid = ''
-            foreach ($line in (& $adbPath shell ps -A)) {
-                if ($line -cmatch $processPattern) {
-                    $appPid = $Matches[1]
-                    break
+            $packageChanged = $false
+            if ($FollowTop) {
+                $component = & $topActivityScript 2>$null
+                if ($LASTEXITCODE -eq 0 -and $component) {
+                    $topPackage = ($component -split '/', 2)[0]
+                    if ($topPackage -cne $PackageName) {
+                        $PackageName = $topPackage
+                        $packageChanged = $true
+                        $reportedPid = $null
+                    }
                 }
             }
 
-            if ($appPid -ne $activePid -or ($logcat -and $logcat.HasExited)) {
+            $appPid = ''
+            if ($PackageName) {
+                $processPattern = '^\s*\S+\s+(\d+)\s+.*\s' + [regex]::Escape($PackageName) + '\s*$'
+                foreach ($line in (& $adbPath shell ps -A)) {
+                    if ($line -cmatch $processPattern) {
+                        $appPid = $Matches[1]
+                        break
+                    }
+                }
+            }
+
+            if ($packageChanged -or $appPid -ne $activePid -or ($logcat -and $logcat.HasExited)) {
                 if ($logcat) {
                     if (!$logcat.HasExited) { Stop-Process -InputObject $logcat -ErrorAction SilentlyContinue }
                     $logcat.Dispose()
@@ -123,11 +146,20 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
                 $activePid = $appPid
             }
 
+            if ($packageChanged -and $headerEnabled) {
+                if (!$appLabels.ContainsKey($PackageName)) { $appLabels[$PackageName] = Get-AppLabel }
+                $appLabel = $appLabels[$PackageName]
+            }
+
             if ($appPid -ne $reportedPid) {
                 if ($headerEnabled) {
                     Write-DumpLogHeader
                 } elseif (!$appPid) {
-                    Write-Host "[Logging...] Waiting for [$PackageName] to start..."
+                    if ($PackageName) {
+                        Write-Host "[Logging...] Waiting for [$PackageName] to start..."
+                    } else {
+                        Write-Host '[Logging...] Waiting for a foreground app...'
+                    }
                 }
                 $reportedPid = $appPid
             }

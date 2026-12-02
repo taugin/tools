@@ -16,8 +16,15 @@ if [ "$FLAG" == "" ] && [ $device_count -gt 1 ]; then
 fi
 
 
+FOLLOW_TOP=false
+if [ "$1" = "--follow-top" ]; then
+    FOLLOW_TOP=true
+fi
+
 adb $FLAG wait-for-device
-if [ $# -le 0 ];then
+if [ "$FOLLOW_TOP" = true ]; then
+    PACKAGE_NAME=""
+elif [ $# -le 0 ];then
 	#获取顶层Activity包名
 	COMPONENT_NAME=$(get_top_activity $FLAG) || exit $?
 	PACKAGE_NAME=${COMPONENT_NAME%%/*}
@@ -52,6 +59,8 @@ read_app_label() {
     [ -n "$label" ] && printf '%s\n' "$label"
 }
 
+declare -A APP_LABELS
+APP_LABEL="Unknown"
 HEADER_ENABLED=false
 FILTER=""
 TERMINAL_ROWS=0
@@ -59,7 +68,9 @@ if [ -t 0 ] && [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] &&
     TTY_STATE=$(stty -g 2>/dev/null); then
     read -r TERMINAL_ROWS _ < <(stty size 2>/dev/null)
     if [[ "$TERMINAL_ROWS" =~ ^[0-9]+$ ]] && [ "$TERMINAL_ROWS" -ge 4 ]; then
-        APP_LABEL=$(read_app_label) || APP_LABEL="Unknown"
+        if [ -n "$PACKAGE_NAME" ]; then
+            APP_LABEL=$(read_app_label) || APP_LABEL="Unknown"
+        fi
         if stty -icanon -echo min 1 time 0; then
             HEADER_ENABLED=true
             shopt -s nocasematch
@@ -70,7 +81,7 @@ fi
 draw_header() {
     local display_pid=${1:-waiting}
     printf '\0337\033[1;1H\033[38;5;252;48;5;236m\033[2K\033[?7lPID: %s | App: %s | Package: %s\033[0m\033[?7h\0338' \
-        "$display_pid" "$APP_LABEL" "$PACKAGE_NAME"
+        "$display_pid" "$APP_LABEL" "${PACKAGE_NAME:-waiting for foreground}"
 }
 
 draw_filter() {
@@ -147,7 +158,26 @@ while true; do
             fi
         fi
 
-        PID=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package && $2 ~ /^[0-9]+$/ { print $2; exit }')
+        if [ "$FOLLOW_TOP" = true ] && COMPONENT_NAME=$(get_top_activity $FLAG 2>/dev/null); then
+            TOP_PACKAGE=${COMPONENT_NAME%%/*}
+            if [ "$TOP_PACKAGE" != "$PACKAGE_NAME" ]; then
+                stop_logcat
+                PACKAGE_NAME=$TOP_PACKAGE
+                REPORTED_PID="unknown"
+                if [ "$HEADER_ENABLED" = true ]; then
+                    if [ -z "${APP_LABELS[$PACKAGE_NAME]:-}" ]; then
+                        APP_LABEL=$(read_app_label) || APP_LABEL="Unknown"
+                        APP_LABELS[$PACKAGE_NAME]=$APP_LABEL
+                    fi
+                    APP_LABEL=${APP_LABELS[$PACKAGE_NAME]}
+                fi
+            fi
+        fi
+
+        PID=""
+        if [ -n "$PACKAGE_NAME" ]; then
+            PID=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package && $2 ~ /^[0-9]+$/ { print $2; exit }')
+        fi
         if [ "$PID" != "$ACTIVE_PID" ] || { [ -n "$LOGCAT_PID" ] && ! kill -0 "$LOGCAT_PID" 2>/dev/null; }; then
             stop_logcat
             ACTIVE_PID=$PID
@@ -157,7 +187,11 @@ while true; do
             if [ "$HEADER_ENABLED" = true ]; then
                 draw_header "$PID"
             elif [ -z "$PID" ]; then
-                echo "[Logging...] Waiting for [$PACKAGE_NAME] to start..."
+                if [ -n "$PACKAGE_NAME" ]; then
+                    echo "[Logging...] Waiting for [$PACKAGE_NAME] to start..."
+                else
+                    echo "[Logging...] Waiting for a foreground app..."
+                fi
             fi
             REPORTED_PID=$PID
         fi
