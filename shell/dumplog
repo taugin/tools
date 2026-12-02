@@ -53,10 +53,18 @@ read_app_label() {
 }
 
 HEADER_ENABLED=false
-if [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]; then
-    APP_LABEL=$(read_app_label) || APP_LABEL="Unknown"
-    HEADER_ENABLED=true
-    printf '\033[2J\033[2;r\033[2;1H'
+FILTER=""
+TERMINAL_ROWS=0
+if [ -t 0 ] && [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] &&
+    TTY_STATE=$(stty -g 2>/dev/null); then
+    read -r TERMINAL_ROWS _ < <(stty size 2>/dev/null)
+    if [[ "$TERMINAL_ROWS" =~ ^[0-9]+$ ]] && [ "$TERMINAL_ROWS" -ge 4 ]; then
+        APP_LABEL=$(read_app_label) || APP_LABEL="Unknown"
+        if stty -icanon -echo min 1 time 0; then
+            HEADER_ENABLED=true
+            shopt -s nocasematch
+        fi
+    fi
 fi
 
 draw_header() {
@@ -65,11 +73,45 @@ draw_header() {
         "$display_pid" "$APP_LABEL" "$PACKAGE_NAME"
 }
 
+draw_filter() {
+    printf '\0337\033[%s;1H\033[38;5;252;48;5;236m\033[2K\033[?7lFilter: %s\033[0m\033[?7h\0338' \
+        "$TERMINAL_ROWS" "$FILTER"
+}
+
+draw_layout() {
+    printf '\033[2J\033[2;%sr\033[2;1H' "$((TERMINAL_ROWS - 1))"
+    draw_header "$ACTIVE_PID"
+    draw_filter
+}
+
+read_filter_key() {
+    local key previous_filter=$FILTER
+    IFS= read -rsn 1 -t 0.03 key || return 0
+    case "$key" in
+        $'\177'|$'\b') FILTER=${FILTER%?} ;;
+        $'\025') FILTER="" ;;
+        $'\e')
+            while IFS= read -rsn 1 -t 0.01 key; do
+                [[ "$key" == [[:alpha:]~] ]] && break
+            done
+            ;;
+        [[:print:]]) FILTER+=$key ;;
+    esac
+    if [ "$FILTER" != "$previous_filter" ]; then
+        draw_filter
+    fi
+}
+
 LOGCAT_PID=""
+LOG_FD=""
 ACTIVE_PID=""
 REPORTED_PID="unknown"
 
 stop_logcat() {
+    if [ -n "$LOG_FD" ]; then
+        exec {LOG_FD}<&-
+        LOG_FD=""
+    fi
     if [ -n "$LOGCAT_PID" ]; then
         kill "$LOGCAT_PID" 2>/dev/null || :
         wait "$LOGCAT_PID" 2>/dev/null || :
@@ -78,38 +120,76 @@ stop_logcat() {
 }
 
 cleanup() {
-    stop_logcat
     if [ "$HEADER_ENABLED" = true ]; then
+        stty "$TTY_STATE"
         printf '\033[r\033[?7h\n'
     fi
+    stop_logcat
 }
 
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
+if [ "$HEADER_ENABLED" = true ]; then
+    draw_layout
+fi
+
+NEXT_POLL=$SECONDS
 while true; do
-    PID=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package && $2 ~ /^[0-9]+$/ { print $2; exit }')
-    if [ "$PID" != "$ACTIVE_PID" ]; then
-        stop_logcat
-        ACTIVE_PID=$PID
-    fi
-
-    if [ "$PID" != "$REPORTED_PID" ]; then
+    if [ "$SECONDS" -ge "$NEXT_POLL" ]; then
+        NEXT_POLL=$((SECONDS + 1))
         if [ "$HEADER_ENABLED" = true ]; then
-            draw_header "$PID"
-        elif [ -z "$PID" ]; then
-            echo "[Logging...] Waiting for [$PACKAGE_NAME] to start..."
+            read -r rows _ < <(stty size 2>/dev/null)
+            if [[ "$rows" =~ ^[0-9]+$ ]] && [ "$rows" -ge 4 ] && [ "$rows" != "$TERMINAL_ROWS" ]; then
+                TERMINAL_ROWS=$rows
+                draw_layout
+            fi
         fi
-        REPORTED_PID=$PID
+
+        PID=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package && $2 ~ /^[0-9]+$/ { print $2; exit }')
+        if [ "$PID" != "$ACTIVE_PID" ] || { [ -n "$LOGCAT_PID" ] && ! kill -0 "$LOGCAT_PID" 2>/dev/null; }; then
+            stop_logcat
+            ACTIVE_PID=$PID
+        fi
+
+        if [ "$PID" != "$REPORTED_PID" ]; then
+            if [ "$HEADER_ENABLED" = true ]; then
+                draw_header "$PID"
+            elif [ -z "$PID" ]; then
+                echo "[Logging...] Waiting for [$PACKAGE_NAME] to start..."
+            fi
+            REPORTED_PID=$PID
+        fi
+
+        if [ -n "$PID" ] && [ -z "$LOGCAT_PID" ]; then
+            echo "[Logging...] Log start: [$PACKAGE_NAME] PID [$PID]"
+            if [ "$HEADER_ENABLED" = true ]; then
+                coproc LOG_STREAM { exec adb $FLAG logcat "--pid=$PID"; }
+                LOGCAT_PID=$LOG_STREAM_PID
+                if [ -n "${LOG_STREAM[0]:-}" ]; then
+                    exec {LOG_FD}<&"${LOG_STREAM[0]}"
+                fi
+            else
+                adb $FLAG logcat "--pid=$PID" &
+                LOGCAT_PID=$!
+            fi
+        fi
     fi
 
-    if [ -n "$PID" ] && { [ -z "$LOGCAT_PID" ] || ! kill -0 "$LOGCAT_PID" 2>/dev/null; }; then
-        stop_logcat
-        echo "[Logging...] Log start: [$PACKAGE_NAME] PID [$PID]"
-        adb $FLAG logcat "--pid=$PID" &
-        LOGCAT_PID=$!
+    if [ "$HEADER_ENABLED" = true ]; then
+        read_filter_key
+        for ((count = 0; count < 128; count++)); do
+            [ -n "$LOG_FD" ] && IFS= read -r -t 0 -u "$LOG_FD" || break
+            if ! IFS= read -r -u "$LOG_FD" line; then
+                stop_logcat
+                break
+            fi
+            if [[ "$line" == *"$FILTER"* ]]; then
+                printf '%s\n' "${line%$'\r'}"
+            fi
+        done
+    else
+        sleep 1
     fi
-
-    sleep 1
 done

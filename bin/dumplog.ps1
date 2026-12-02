@@ -39,6 +39,21 @@ function Get-AppLabel {
     return 'Unknown'
 }
 
+function Write-DumpLogHeader {
+    $displayPid = if ($activePid) { $activePid } else { 'waiting' }
+    [Console]::Write("${escape}7${escape}[1;1H${escape}[38;5;252;48;5;236m${escape}[2K${escape}[?7lPID: $displayPid | App: $appLabel | Package: $PackageName${escape}[0m${escape}[?7h${escape}8")
+}
+
+function Write-FilterRow {
+    [Console]::Write("${escape}7${escape}[${terminalRows};1H${escape}[38;5;252;48;5;236m${escape}[2K${escape}[?7lFilter: $filter${escape}[0m${escape}[?7h${escape}8")
+}
+
+function Reset-DumpLogLayout {
+    [Console]::Write("${escape}[2J${escape}[2;$($terminalRows - 1)r${escape}[2;1H")
+    Write-DumpLogHeader
+    Write-FilterRow
+}
+
 $adbPath = (Get-Command adb.exe -CommandType Application -ErrorAction Stop).Source
 $processPattern = '^\s*\S+\s+(\d+)\s+.*\s' + [regex]::Escape($PackageName) + '\s*$'
 $logcat = $null
@@ -46,9 +61,15 @@ $activePid = ''
 $reportedPid = $null
 $headerEnabled = $false
 $escape = [char]27
+$filter = ''
+$terminalRows = 0
+$logLine = $null
+$nextPoll = 0
+$clock = [Diagnostics.Stopwatch]::StartNew()
 
 try {
-    if (![Console]::IsOutputRedirected -and $env:TERM -ne 'dumb') {
+    if (![Console]::IsOutputRedirected -and ![Console]::IsInputRedirected -and
+        $env:TERM -ne 'dumb' -and [Console]::WindowHeight -ge 4) {
         try {
             Add-Type -Namespace DumpLog -Name ConsoleMode -MemberDefinition @"
 [System.Runtime.InteropServices.DllImport("kernel32.dll")]
@@ -69,44 +90,94 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
     }
     if ($headerEnabled) {
         $appLabel = Get-AppLabel
-        [Console]::Write("${escape}[2J${escape}[2;r${escape}[2;1H")
+        $terminalRows = [Console]::WindowHeight
+        Reset-DumpLogLayout
     }
 
     while ($true) {
-        $appPid = ''
-        foreach ($line in (& $adbPath shell ps -A)) {
-            if ($line -cmatch $processPattern) {
-                $appPid = $Matches[1]
-                break
-            }
-        }
-
-        if ($appPid -ne $activePid) {
-            if ($logcat) {
-                if (!$logcat.HasExited) { Stop-Process -InputObject $logcat -ErrorAction SilentlyContinue }
-                $logcat.Dispose()
-                $logcat = $null
-            }
-            $activePid = $appPid
-        }
-
-        if ($appPid -ne $reportedPid) {
+        if ($clock.ElapsedMilliseconds -ge $nextPoll) {
+            $nextPoll = $clock.ElapsedMilliseconds + 1000
             if ($headerEnabled) {
-                $displayPid = if ($appPid) { $appPid } else { 'waiting' }
-                [Console]::Write("${escape}7${escape}[1;1H${escape}[38;5;252;48;5;236m${escape}[2K${escape}[?7lPID: $displayPid | App: $appLabel | Package: $PackageName${escape}[0m${escape}[?7h${escape}8")
-            } elseif (!$appPid) {
-                Write-Host "[Logging...] Waiting for [$PackageName] to start..."
+                $rows = [Console]::WindowHeight
+                if ($rows -ge 4 -and $rows -ne $terminalRows) {
+                    $terminalRows = $rows
+                    Reset-DumpLogLayout
+                }
             }
-            $reportedPid = $appPid
+
+            $appPid = ''
+            foreach ($line in (& $adbPath shell ps -A)) {
+                if ($line -cmatch $processPattern) {
+                    $appPid = $Matches[1]
+                    break
+                }
+            }
+
+            if ($appPid -ne $activePid -or ($logcat -and $logcat.HasExited)) {
+                if ($logcat) {
+                    if (!$logcat.HasExited) { Stop-Process -InputObject $logcat -ErrorAction SilentlyContinue }
+                    $logcat.Dispose()
+                    $logcat = $null
+                    $logLine = $null
+                }
+                $activePid = $appPid
+            }
+
+            if ($appPid -ne $reportedPid) {
+                if ($headerEnabled) {
+                    Write-DumpLogHeader
+                } elseif (!$appPid) {
+                    Write-Host "[Logging...] Waiting for [$PackageName] to start..."
+                }
+                $reportedPid = $appPid
+            }
+
+            if ($appPid -and !$logcat) {
+                Write-Host "[Logging...] Log start: [$PackageName] PID [$appPid]"
+                if ($headerEnabled) {
+                    $startInfo = New-Object Diagnostics.ProcessStartInfo
+                    $startInfo.FileName = $adbPath
+                    $startInfo.Arguments = "logcat --pid=$appPid"
+                    $startInfo.UseShellExecute = $false
+                    $startInfo.RedirectStandardOutput = $true
+                    $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
+                    $logcat = [Diagnostics.Process]::Start($startInfo)
+                    $logLine = $logcat.StandardOutput.ReadLineAsync()
+                } else {
+                    $logcat = Start-Process -FilePath $adbPath -ArgumentList @('logcat', "--pid=$appPid") -NoNewWindow -PassThru
+                }
+            }
         }
 
-        if ($appPid -and (!$logcat -or $logcat.HasExited)) {
-            if ($logcat) { $logcat.Dispose() }
-            Write-Host "[Logging...] Log start: [$PackageName] PID [$appPid]"
-            $logcat = Start-Process -FilePath $adbPath -ArgumentList @('logcat', "--pid=$appPid") -NoNewWindow -PassThru
-        }
+        if ($headerEnabled) {
+            $previousFilter = $filter
+            while ([Console]::KeyAvailable) {
+                $key = [Console]::ReadKey($true)
+                if ($key.Key -eq 'Backspace' -and $filter.Length) {
+                    $filter = $filter.Substring(0, $filter.Length - 1)
+                } elseif ($key.Key -eq 'U' -and ($key.Modifiers -band [ConsoleModifiers]::Control)) {
+                    $filter = ''
+                } elseif (![char]::IsControl($key.KeyChar)) {
+                    $filter += $key.KeyChar
+                }
+            }
+            if ($filter -cne $previousFilter) { Write-FilterRow }
 
-        Start-Sleep -Seconds 1
+            for ($count = 0; $count -lt 128 -and $logLine -and $logLine.IsCompleted; $count++) {
+                if ($logLine.IsFaulted -or $logLine.IsCanceled -or $null -eq $logLine.Result) {
+                    $logLine = $null
+                    break
+                }
+                $line = $logLine.Result
+                if (!$filter -or $line.IndexOf($filter, [StringComparison]::OrdinalIgnoreCase) -ge 0) {
+                    [Console]::WriteLine($line)
+                }
+                $logLine = $logcat.StandardOutput.ReadLineAsync()
+            }
+            Start-Sleep -Milliseconds 30
+        } else {
+            Start-Sleep -Seconds 1
+        }
     }
 } finally {
     if ($logcat) {
