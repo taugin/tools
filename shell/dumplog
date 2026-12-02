@@ -24,18 +24,92 @@ if [ $# -le 0 ];then
 else
 	PACKAGE_NAME=$1
 fi
-#echo $PACKAGE_NAME
-#获取顶层Activity用户名
-USER_NAME_ARRAY=($(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package { print $1, $2; exit }'))
-USER_NAME=${USER_NAME_ARRAY[0]}
-PID=${USER_NAME_ARRAY[1]}
-#echo "pid = " $PID
-if [ "$PID" != "" ];then
-	echo [Logging...] $USER_NAME    $PID      $PACKAGE_NAME
-	echo
-	cmd="adb $FLAG logcat  --pid=$PID"
-	echo [Logging...] [$cmd]
-	$cmd
-else
-	echo [Logging...] "进程未运行"
+read_app_label() {
+    local aapt2_path apk_paths apk_path local_apk native_apk label
+    aapt2_path=$(command -v aapt2) || aapt2_path="$(dirname "$0")/../bin/aapt2.exe"
+    [ -x "$aapt2_path" ] || return 1
+
+    apk_paths=$(adb $FLAG shell pm path "$PACKAGE_NAME" | tr -d '\r')
+    apk_path=$(printf '%s\n' "$apk_paths" | awk '
+        /^package:/ {
+            path = substr($0, 9)
+            if (first == "") first = path
+            if (path ~ /\/base\.apk$/) { first = path; exit }
+        }
+        END { if (first != "") print first }
+    ')
+    [ -n "$apk_path" ] || return 1
+
+    local_apk=$(mktemp) || return 1
+    trap 'rm -f -- "$local_apk"' EXIT
+    native_apk=$local_apk
+    if command -v cygpath >/dev/null 2>&1; then
+        native_apk=$(cygpath -w "$local_apk") || return 1
+    fi
+    MSYS2_ARG_CONV_EXCL='*' adb $FLAG pull "$apk_path" "$native_apk" >/dev/null 2>&1 || return 1
+    label=$("$aapt2_path" dump badging "$native_apk" 2>/dev/null |
+        tr -d '\r' | sed -n "s/^application-label:'\(.*\)'$/\1/p" | head -n 1 | tr -d '[:cntrl:]')
+    [ -n "$label" ] && printf '%s\n' "$label"
+}
+
+HEADER_ENABLED=false
+if [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ]; then
+    APP_LABEL=$(read_app_label) || APP_LABEL="Unknown"
+    HEADER_ENABLED=true
+    printf '\033[2J\033[2;r\033[2;1H'
 fi
+
+draw_header() {
+    local display_pid=${1:-waiting}
+    printf '\0337\033[1;1H\033[38;5;252;48;5;236m\033[2K\033[?7lPID: %s | App: %s | Package: %s\033[0m\033[?7h\0338' \
+        "$display_pid" "$APP_LABEL" "$PACKAGE_NAME"
+}
+
+LOGCAT_PID=""
+ACTIVE_PID=""
+REPORTED_PID="unknown"
+
+stop_logcat() {
+    if [ -n "$LOGCAT_PID" ]; then
+        kill "$LOGCAT_PID" 2>/dev/null || :
+        wait "$LOGCAT_PID" 2>/dev/null || :
+        LOGCAT_PID=""
+    fi
+}
+
+cleanup() {
+    stop_logcat
+    if [ "$HEADER_ENABLED" = true ]; then
+        printf '\033[r\033[?7h\n'
+    fi
+}
+
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+
+while true; do
+    PID=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package && $2 ~ /^[0-9]+$/ { print $2; exit }')
+    if [ "$PID" != "$ACTIVE_PID" ]; then
+        stop_logcat
+        ACTIVE_PID=$PID
+    fi
+
+    if [ "$PID" != "$REPORTED_PID" ]; then
+        if [ "$HEADER_ENABLED" = true ]; then
+            draw_header "$PID"
+        elif [ -z "$PID" ]; then
+            echo "[Logging...] Waiting for [$PACKAGE_NAME] to start..."
+        fi
+        REPORTED_PID=$PID
+    fi
+
+    if [ -n "$PID" ] && { [ -z "$LOGCAT_PID" ] || ! kill -0 "$LOGCAT_PID" 2>/dev/null; }; then
+        stop_logcat
+        echo "[Logging...] Log start: [$PACKAGE_NAME] PID [$PID]"
+        adb $FLAG logcat "--pid=$PID" &
+        LOGCAT_PID=$!
+    fi
+
+    sleep 1
+done
