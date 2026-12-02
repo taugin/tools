@@ -1,6 +1,5 @@
 #!/usr/bin/python
 # coding: UTF-8
-import platform
 import sys
 import os
 import zipfile
@@ -27,7 +26,7 @@ def input_no(prompt, start, end):
             i = input(prompt)
             if i != None and i.isdigit() and int(i) >= start and int(i) <= end:
                 return i
-    except:
+    except Exception:
         Log.out("")
     return None
 
@@ -38,7 +37,7 @@ def wait_usb_devices():
         devices = []
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, shell=False)
         p.wait()
-    except:
+    except Exception:
         pass
     Log.out("[Logging...] 设备连接成功\n")
 
@@ -67,48 +66,38 @@ def get_select_devices():
             else:
                 Log.out("")
             return devices[int(no) - 1][0]
-    except:
+    except Exception:
         pass
     return None
 
+def parse_foreground_activity(output):
+    # 优先读取系统汇总，再兼容不同 Android 版本的字段。
+    for field in ("ResumedActivity", "topResumedActivity", "mResumedActivity"):
+        components = set(re.findall(
+            rf"^ *{field} *[:=] *ActivityRecord\{{\S+ +u\d+"
+            r" +([\w.]+)/([\w.$]+)(?=[\s}])",
+            output,
+            re.MULTILINE,
+        ))
+        if components:
+            if len(components) == 1:
+                return components.pop()
+            return None, None
+    return None, None
+
+
 def getpackage():
-    is_windows = platform.system().lower() == "windows"
-    if (SELECT_DEVICE != None and len(SELECT_DEVICE) > 0) :
-        if is_windows:
-            cmdlist = [Common.ADB, "-s", SELECT_DEVICE, "shell", "dumpsys", "activity", "activities"]
-        else:
-            cmdlist = [Common.ADB, "-s", SELECT_DEVICE, "shell", "dumpsys", "activity", "top"]
-    else:
-        if is_windows:
-            cmdlist = [Common.ADB, "-s", SELECT_DEVICE, "shell", "dumpsys", "activity", "activities"]
-        else:
-            cmdlist = [Common.ADB, "-d", "shell", "dumpsys", "activity", "top"]
-    p = subprocess.Popen(cmdlist, stdout=subprocess.PIPE)
-    # p.wait()
-    pkglist = []
-    actlist = []
-    if (p != None):
-        for line in p.stdout.readlines():
-            string = line.decode().replace("\n", "")
-            string = string.lstrip()
-            if is_windows:
-                contain_activity = "mFocusedWindow" in string
-            else:
-                contain_activity = string.startswith("ACTIVITY")
-            if (contain_activity):
-                str_list = string.split(" ")
-                if (str_list != None and len(str_list) > 1):
-                    component_name = None
-                    for item in str_list:
-                        if "/" in item:
-                            component_name = item
-                    if component_name != None:
-                        component_split = component_name.split("/")
-                        if (component_split != None and len(component_split) > 1):
-                            pkglist += [component_split[0]]
-                            actlist += [component_split[1]]
-    package = pkglist[-1] if len(pkglist) > 0 else None
-    activity = actlist[-1] if len(actlist) > 0 else None
+    device_args = ["-s", SELECT_DEVICE] if SELECT_DEVICE else ["-d"]
+    command = [Common.ADB, *device_args, "shell", "dumpsys", "activity", "activities"]
+    package, activity = None, None
+    try:
+        result = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                encoding="utf-8", errors="replace", timeout=10, check=True)
+        package, activity = parse_foreground_activity(result.stdout)
+    except subprocess.CalledProcessError as error:
+        Log.out("[Logging...] 读取前台应用失败：%s" % (error.stderr.strip() or error))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        Log.out("[Logging...] 读取前台应用失败：%s" % error)
     Log.out("[Logging...] 顶层APK包名 : [%s]" % (package if package != None else "Can not find top package"))
     Log.out("[Logging...] 顶层APK类名 : [%s]" % (activity if activity != None else "Can not find top activity"))
     return package
@@ -234,7 +223,7 @@ def get_app_info(apkFile):
                     apk_info["pkgname"] = tmpsplit[0].split("=")[1]
                     apk_info["vercode"] = tmpsplit[1].split("=")[1]
                     apk_info["vername"] = tmpsplit[2].split("=")[1]
-            except:
+            except Exception:
                 pass
         elif (tmp.startswith("application-label")):
             try:
@@ -244,7 +233,7 @@ def get_app_info(apkFile):
                 tmppkg = tmppkg.replace("'", "")
                 label = tmppkg.split(":")[1]
                 apk_info["apklabel"] = label
-            except:
+            except Exception:
                 pass
         elif (tmp.startswith("targetSdkVersion")):
             try:
@@ -254,7 +243,7 @@ def get_app_info(apkFile):
                 tmppkg = tmppkg.replace("'", "")
                 target_version = tmppkg.split(":")[1]
                 apk_info["target_version"] = target_version
-            except:
+            except Exception:
                 pass
         elif (tmp.startswith("sdkVersion")):
             try:
@@ -264,7 +253,7 @@ def get_app_info(apkFile):
                 tmppkg = tmppkg.replace("'", "")
                 min_version = tmppkg.split(":")[1]
                 apk_info["min_version"] = min_version
-            except:
+            except Exception:
                 pass
     return apk_info
 
@@ -353,4 +342,8 @@ def pullapk():
             Common.pause()
     else:
         time.sleep(3)
-pullapk()
+try:
+    pullapk()
+except KeyboardInterrupt:
+    print()
+    sys.exit(130)
