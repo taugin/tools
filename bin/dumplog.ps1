@@ -1,4 +1,4 @@
-param(
+﻿param(
     [string] $PackageName,
     [switch] $FollowTop
 )
@@ -174,16 +174,16 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
                     Write-DumpLogHeader
                 } elseif (!$appPid) {
                     if ($PackageName) {
-                        Write-Host "[Logging...] Waiting for [$PackageName] to start..."
+                        Write-Host "[Logging...] 等待应用启动 : [$PackageName]"
                     } else {
-                        Write-Host '[Logging...] Waiting for a foreground app...'
+                        Write-Host '[Logging...] 等待前台应用 : [...]'
                     }
                 }
                 $reportedPid = $appPid
             }
 
             if ($appPid -and !$logcat) {
-                Write-Host "[Logging...] Log start: [$PackageName] PID [$appPid]"
+                Write-Host "[Logging...] 开始输出日志 : [$PackageName] PID [$appPid]"
                 if ($headerEnabled) {
                     $startInfo = New-Object Diagnostics.ProcessStartInfo
                     $startInfo.FileName = $adbPath

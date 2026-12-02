@@ -31,15 +31,13 @@ def input_no(prompt, start, end):
     return None
 
 def wait_usb_devices():
-    Log.out("\n[Logging...] 等待设备连接")
+    Log.out("\n[Logging...] 等待设备连接 : [...]")
     try:
-        cmd = [Common.ADB, "wait-for-device"]
-        devices = []
-        p = subprocess.Popen(cmd, stdout=subprocess.PIPE, shell=False)
-        p.wait()
-    except Exception:
-        pass
-    Log.out("[Logging...] 设备连接成功\n")
+        subprocess.run([Common.ADB, "wait-for-device"], stdin=subprocess.DEVNULL, check=True)
+    except (OSError, subprocess.CalledProcessError) as error:
+        Log.out("[Logging...] 设备连接失败 : [%s]" % error)
+        return
+    Log.out("[Logging...] 设备连接成功 : [OK]\n")
 
 def get_select_devices():
     wait_usb_devices()
@@ -98,11 +96,11 @@ def getpackage():
         )
         package, activity = parse_foreground_activity(result.stdout)
     except subprocess.CalledProcessError as error:
-        Log.out("[Logging...] 读取前台应用失败：%s" % (error.stderr.strip() or error))
+        Log.out("[Logging...] 前台识别失败 : [%s]" % (error.stderr.strip() or error))
     except (OSError, subprocess.TimeoutExpired) as error:
-        Log.out("[Logging...] 读取前台应用失败：%s" % error)
-    Log.out("[Logging...] 顶层APK包名 : [%s]" % (package if package != None else "Can not find top package"))
-    Log.out("[Logging...] 顶层APK类名 : [%s]" % (activity if activity != None else "Can not find top activity"))
+        Log.out("[Logging...] 前台识别失败 : [%s]" % error)
+    Log.out("[Logging...] 顶层应用包名 : [%s]" % (package if package != None else "未知"))
+    Log.out("[Logging...] 顶层活动类名 : [%s]" % (activity if activity != None else "未知"))
     return package
 
 def getapkfile(package):
@@ -123,14 +121,14 @@ def getapkfile(package):
                     apkFileList += [tmp]
 
     apkfilelen = len(apkFileList)
-    Log.out("[Logging...] 顶层APK数量 : [%d]" % apkfilelen)
+    Log.out("[Logging...] 应用文件数量 : [%d]" % apkfilelen)
     if (apkfilelen > 1):
         number = 1
-        Log.out("[Logging...] 顶层APK文件 : [0] 拉取所有apk")
+        Log.out("[Logging...] 顶层应用文件 : [0] 拉取全部文件")
         for apk in apkFileList:
-            Log.out("[Logging...] 顶层APK文件 : [%d] [%s]" % (number, apk))
+            Log.out("[Logging...] 顶层应用文件 : [%d] [%s]" % (number, apk))
             number = number + 1
-        index = input_no("[Logging...] 输入APK序号 : ", 0, apkfilelen)
+        index = input_no("[Logging...] 输入应用序号 : ", 0, apkfilelen)
         if index == None:
             return []
         if (int(index) == 0):
@@ -139,12 +137,12 @@ def getapkfile(package):
             apkfile = apkFileList[int(index) - 1]
     elif (apkfilelen == 1):
         apkfile = apkFileList[0]
-        Log.out("[Logging...] 顶层APK文件 : [%s]" % apkfile)
-    return [apkfile]
+        Log.out("[Logging...] 顶层应用文件 : [%s]" % apkfile)
+    return [apkfile] if apkfile else []
 
 def pullspecapk(apkfile, package, to_dir):
     if (apkfile != None and apkfile != ""):
-        Log.out("[Logging...] 获取APK文件 : [%s]" % apkfile)
+        Log.out("[Logging...] 获取应用文件 : [%s]" % apkfile)
         basename = os.path.basename(apkfile)
         basename, ext = os.path.splitext(basename)
         if (to_dir):
@@ -201,7 +199,7 @@ def pullspecapk(apkfile, package, to_dir):
             if (os.path.exists(PathCompat.fsPath(newFile))):
                 os.remove(PathCompat.fsPath(newFile))
             os.rename(PathCompat.fsPath(tempFile), PathCompat.fsPath(newFile))
-            Log.out("[Logging...] 获取APK成功 : [%s]" % newFile)
+            Log.out("[Logging...] 获取应用成功 : [%s]" % newFile)
         return newFileName
 
 def get_app_info(apkFile):
@@ -268,13 +266,13 @@ def uninstallApk(package):
     subprocess.Popen(cmdlist, stdout=subprocess.PIPE, stderr=subprocess.PIPE, shell=False)
 
 def confirmUninstall():
-    result = input("[Logging...] 确认卸载APK : [Y/N] ")
+    result = input("[Logging...] 确认卸载应用 : [Y/N] ")
     if result == "Y" or result == "y":
         return True
     return False
 
 def getCmd():
-    result = input("[Logging...] 处理APK文件 : [拉取 : P , 卸载 : U] ")
+    result = input("[Logging...] 处理应用文件 : [拉取 : P , 卸载 : U] ")
     if (result == None) :
         return None
     result = result.lower()
@@ -304,11 +302,11 @@ def show_apk_detail(package):
         if (s.startswith("versionCode=")):
             detail = s[len("versionCode="):]
             if detail != "null":
-                Log.out("[Logging...] 显示APK版本 : [%s]" % detail)
+                Log.out("[Logging...] 显示应用版本 : [%s]" % detail)
         elif (s.startswith("versionName=")):
             detail = s[len("versionName="):]
             if detail != "null":
-                Log.out("[Logging...] 显示APK版本 : [%s]" % detail)
+                Log.out("[Logging...] 显示应用版本 : [%s]" % detail)
 
 def pullapk():
     global SELECT_DEVICE
@@ -329,7 +327,7 @@ def pullapk():
                         newFileName = tmpName
                 if to_dir:
                     newFilePath = os.path.join(os.getcwd(), "{}.xapk".format(newFileName))
-                    Log.out("[Logging...] 拉取APK名称 : [{}]".format(newFilePath))
+                    Log.out("[Logging...] 拉取应用名称 : [{}]".format(newFilePath))
                     all_apks = os.listdir(PathCompat.fsPath(os.path.join(os.getcwd(), package)))
                     xapk_zip = zipfile.ZipFile(PathCompat.fsPath(newFilePath), "w")
                     for apk in all_apks:
@@ -341,7 +339,7 @@ def pullapk():
                 time.sleep(3)
         elif (cmd == "u" and confirmUninstall()):
             uninstallApk(package)
-            Log.out("[Logging...] 卸载APK成功 : [%s]" % package)
+            Log.out("[Logging...] 卸载应用成功 : [%s]" % package)
             Common.pause()
     else:
         time.sleep(3)

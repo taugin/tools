@@ -1,7 +1,7 @@
 . "$(dirname "$0")/top-activity" || exit $?
 
-echo [Logging...] 执行脚本参数 ：[$*]
-echo [Logging...] 等待设备连接 : [...]
+echo "[Logging...] 执行脚本参数 : [$*]"
+echo "[Logging...] 等待设备连接 : [...]"
 
 FLAG=""
 if [ "$1" == "-d" ] || [ "$1" == "-e" ];then
@@ -21,7 +21,8 @@ if [ "$1" = "--follow-top" ]; then
     FOLLOW_TOP=true
 fi
 
-adb $FLAG wait-for-device
+adb $FLAG wait-for-device || exit $?
+echo "[Logging...] 设备连接成功 : [OK]"
 if [ "$FOLLOW_TOP" = true ]; then
     PACKAGE_NAME=""
 elif [ $# -le 0 ];then
@@ -211,16 +212,16 @@ while true; do
                 draw_header "$PID"
             elif [ -z "$PID" ]; then
                 if [ -n "$PACKAGE_NAME" ]; then
-                    echo "[Logging...] Waiting for [$PACKAGE_NAME] to start..."
+                    echo "[Logging...] 等待应用启动 : [$PACKAGE_NAME]"
                 else
-                    echo "[Logging...] Waiting for a foreground app..."
+                    echo "[Logging...] 等待前台应用 : [...]"
                 fi
             fi
             REPORTED_PID=$PID
         fi
 
         if [ -n "$PID" ] && [ -z "$LOGCAT_PID" ]; then
-            echo "[Logging...] Log start: [$PACKAGE_NAME] PID [$PID]"
+            echo "[Logging...] 开始输出日志 : [$PACKAGE_NAME] PID [$PID]"
             if [ "$HEADER_ENABLED" = true ]; then
                 coproc LOG_STREAM { exec adb $FLAG logcat "--pid=$PID"; }
                 LOGCAT_PID=$LOG_STREAM_PID

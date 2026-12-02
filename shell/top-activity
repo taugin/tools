@@ -29,7 +29,7 @@ get_top_activity() {
             exit 1
         }
     ') || {
-        echo "[Logging...] Cannot determine the foreground activity." >&2
+        echo "[Logging...] 前台识别失败 : [...]" >&2
         return 1
     }
     printf '%s\n' "$component"

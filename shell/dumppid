@@ -1,6 +1,6 @@
 . "$(dirname "$0")/top-activity" || exit $?
 
-echo [Logging...] 执行脚本参数 ：[$*]
+echo "[Logging...] 执行脚本参数 : [$*]"
 
 FLAG=""
 if [ "$1" == "-d" ] || [ "$1" == "-e" ];then
@@ -34,10 +34,11 @@ done
 
 PACKAGE_NAME="$1"
 SHOW_TOP_ACTIVITY_ALWAYS=false
-echo [Logging...] PACKAGE_NAME : [$PACKAGE_NAME] LOOP : [$LOOP]
-echo [Logging...] 等待设备连接 : [...]
-adb $FLAG wait-for-device
-echo [Logging...] 设备已经连接...
+echo "[Logging...] 指定应用包名 : [$PACKAGE_NAME]"
+echo "[Logging...] 循环监控状态 : [$LOOP]"
+echo "[Logging...] 等待设备连接 : [...]"
+adb $FLAG wait-for-device || exit $?
+echo "[Logging...] 设备连接成功 : [OK]"
 USER_NAME=""
 if [ "$PACKAGE_NAME" == "" ];then
     #获取顶层Activity包名
@@ -49,16 +50,16 @@ if [ "$PACKAGE_NAME" == "" ];then
     USER_NAME_ARRAY=($(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package { print $1; exit }'))
     USER_NAME=${USER_NAME_ARRAY[0]}
     #echo $USER_NAME
-	echo [Logging...] Top Package : [$PACKAGE_NAME]
-    echo [Logging...] TopActivity : [$ACTIVITY_NAME]
+	echo "[Logging...] 顶层应用包名 : [$PACKAGE_NAME]"
+    echo "[Logging...] 顶层活动类名 : [$ACTIVITY_NAME]"
 else
     USER_NAME=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package { print $1; exit }')
 fi
-echo [Logging...] $USER_NAME      $PACKAGE_NAME
+echo "[Logging...] 应用进程用户 : [$USER_NAME] [$PACKAGE_NAME]"
 echo
 
 if [ "$USER_NAME" == "" ];then
-    echo [Logging...] [$PACKAGE_NAME] 未运行
+    echo "[Logging...] 应用尚未运行 : [$PACKAGE_NAME]"
     exit
 fi
 
@@ -70,12 +71,12 @@ do
         PACKAGE_NAME=${COMPONENT_NAME%%/*}
         ACTIVITY_NAME=${COMPONENT_NAME#*/}
         echo "--------------------------------------------------------------"
-        echo [Logging...] Top Package : [$PACKAGE_NAME]
-        echo [Logging...] TopActivity : [$ACTIVITY_NAME]
+        echo "[Logging...] 顶层应用包名 : [$PACKAGE_NAME]"
+        echo "[Logging...] 顶层活动类名 : [$ACTIVITY_NAME]"
     else
         echo "--------------------------------------------------------------"
     fi
-    echo [Logging...]  $(date +"%Y:%m:%d %H:%M:%S")
+    echo "[Logging...] 当前采样时间 : [$(date +"%Y:%m:%d %H:%M:%S")]"
     adb $FLAG shell ps -A | grep $USER_NAME
     if [ "$LOOP" != "true" ]; then
         break;
