@@ -1,4 +1,4 @@
-$activityDump = & adb shell dumpsys activity activities
+$activityDump = & adb shell -n dumpsys activity activities
 if ($LASTEXITCODE -ne 0) { exit 1 }
 
 foreach ($field in @('ResumedActivity', 'topResumedActivity', 'mResumedActivity')) {

@@ -1,6 +1,6 @@
 get_top_activity() {
     local activity_dump component
-    activity_dump=$(adb "$@" shell dumpsys activity activities) || return 1
+    activity_dump=$(adb "$@" shell dumpsys activity activities </dev/null) || return 1
     component=$(printf '%s\n' "$activity_dump" | awk '
         /^[ ]*ResumedActivity[ ]*[:=]/    { priority = 1 }
         /^[ ]*topResumedActivity[ ]*[:=]/ { priority = 2 }

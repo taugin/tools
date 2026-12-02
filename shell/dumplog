@@ -36,7 +36,7 @@ read_app_label() {
     aapt2_path=$(command -v aapt2) || aapt2_path="$(dirname "$0")/../bin/aapt2.exe"
     [ -x "$aapt2_path" ] || return 1
 
-    apk_paths=$(adb $FLAG shell pm path "$PACKAGE_NAME" | tr -d '\r')
+    apk_paths=$(adb $FLAG shell pm path "$PACKAGE_NAME" </dev/null | tr -d '\r')
     apk_path=$(printf '%s\n' "$apk_paths" | awk '
         /^package:/ {
             path = substr($0, 9)
@@ -64,10 +64,11 @@ APP_LABEL="Unknown"
 HEADER_ENABLED=false
 FILTER=""
 TERMINAL_ROWS=0
+TERMINAL_COLUMNS=0
 if [ -t 0 ] && [ -t 1 ] && [ -n "${TERM:-}" ] && [ "$TERM" != dumb ] &&
     TTY_STATE=$(stty -g 2>/dev/null); then
-    read -r TERMINAL_ROWS _ < <(stty size 2>/dev/null)
-    if [[ "$TERMINAL_ROWS" =~ ^[0-9]+$ ]] && [ "$TERMINAL_ROWS" -ge 4 ]; then
+    read -r TERMINAL_ROWS TERMINAL_COLUMNS < <(stty size 2>/dev/null)
+    if [[ "$TERMINAL_ROWS" =~ ^[0-9]+$ && "$TERMINAL_COLUMNS" =~ ^[0-9]+$ ]] && [ "$TERMINAL_ROWS" -ge 4 ]; then
         if [ -n "$PACKAGE_NAME" ]; then
             APP_LABEL=$(read_app_label) || APP_LABEL="Unknown"
         fi
@@ -85,29 +86,38 @@ draw_header() {
 }
 
 draw_filter() {
+    local visible_filter=$FILTER available=$((TERMINAL_COLUMNS - 8))
+    if [ "$available" -le 0 ]; then
+        visible_filter=""
+    elif [ "${#FILTER}" -gt "$available" ] && [ "$available" -gt 3 ]; then
+        visible_filter="...${FILTER: -$((available - 3))}"
+    fi
     printf '\0337\033[%s;1H\033[38;5;252;48;5;236m\033[2K\033[?7lFilter: %s\033[0m\033[?7h\0338' \
-        "$TERMINAL_ROWS" "$FILTER"
+        "$TERMINAL_ROWS" "$visible_filter"
 }
 
 draw_layout() {
-    printf '\033[2J\033[2;%sr\033[2;1H' "$((TERMINAL_ROWS - 1))"
+    printf '\033[2;%sr\033[%s;1H' "$((TERMINAL_ROWS - 1))" "$((TERMINAL_ROWS - 1))"
     draw_header "$ACTIVE_PID"
     draw_filter
 }
 
-read_filter_key() {
-    local key previous_filter=$FILTER
-    IFS= read -rsn 1 -t 0.03 key || return 0
-    case "$key" in
-        $'\177'|$'\b') FILTER=${FILTER%?} ;;
-        $'\025') FILTER="" ;;
-        $'\e')
-            while IFS= read -rsn 1 -t 0.01 key; do
-                [[ "$key" == [[:alpha:]~] ]] && break
-            done
-            ;;
-        [[:print:]]) FILTER+=$key ;;
-    esac
+read_filter_keys() {
+    local key count previous_filter=$FILTER delay=0.03
+    for ((count = 0; count < 128; count++)); do
+        IFS= read -rn 1 -t "$delay" key || break
+        delay=0.005
+        case "$key" in
+            $'\177'|$'\b') FILTER=${FILTER%?} ;;
+            $'\025') FILTER="" ;;
+            $'\e')
+                while IFS= read -rn 1 -t 0.01 key; do
+                    [[ "$key" == [[:alpha:]~] ]] && break
+                done
+                ;;
+            [[:print:]]) FILTER+=$key ;;
+        esac
+    done
     if [ "$FILTER" != "$previous_filter" ]; then
         draw_filter
     fi
@@ -115,10 +125,12 @@ read_filter_key() {
 
 LOGCAT_PID=""
 LOG_FD=""
+LOG_FRAGMENT=""
 ACTIVE_PID=""
 REPORTED_PID="unknown"
 
 stop_logcat() {
+    LOG_FRAGMENT=""
     if [ -n "$LOG_FD" ]; then
         exec {LOG_FD}<&-
         LOG_FD=""
@@ -133,7 +145,7 @@ stop_logcat() {
 cleanup() {
     if [ "$HEADER_ENABLED" = true ]; then
         stty "$TTY_STATE"
-        printf '\033[r\033[?7h\n'
+        printf '\033[r\033[?7h\033[%s;1H\033[2K' "$TERMINAL_ROWS"
     fi
     stop_logcat
 }
@@ -143,6 +155,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 if [ "$HEADER_ENABLED" = true ]; then
+    printf '\033[2J'
     draw_layout
 fi
 
@@ -151,10 +164,20 @@ while true; do
     if [ "$SECONDS" -ge "$NEXT_POLL" ]; then
         NEXT_POLL=$((SECONDS + 1))
         if [ "$HEADER_ENABLED" = true ]; then
-            read -r rows _ < <(stty size 2>/dev/null)
-            if [[ "$rows" =~ ^[0-9]+$ ]] && [ "$rows" -ge 4 ] && [ "$rows" != "$TERMINAL_ROWS" ]; then
-                TERMINAL_ROWS=$rows
-                draw_layout
+            read -r rows columns < <(stty size 2>/dev/null)
+            if [[ "$rows" =~ ^[0-9]+$ && "$columns" =~ ^[0-9]+$ ]] && [ "$rows" -ge 4 ]; then
+                if [ "$rows" != "$TERMINAL_ROWS" ]; then
+                    if [ "$rows" -gt "$TERMINAL_ROWS" ]; then
+                        printf '\033[%s;1H\033[2K' "$TERMINAL_ROWS"
+                    fi
+                    TERMINAL_ROWS=$rows
+                    TERMINAL_COLUMNS=$columns
+                    draw_layout
+                elif [ "$columns" != "$TERMINAL_COLUMNS" ]; then
+                    TERMINAL_COLUMNS=$columns
+                    draw_header "$ACTIVE_PID"
+                    draw_filter
+                fi
             fi
         fi
 
@@ -176,7 +199,7 @@ while true; do
 
         PID=""
         if [ -n "$PACKAGE_NAME" ]; then
-            PID=$(adb $FLAG shell ps -A | awk -v package="$PACKAGE_NAME" '$NF == package && $2 ~ /^[0-9]+$/ { print $2; exit }')
+            PID=$(adb $FLAG shell ps -A </dev/null | awk -v package="$PACKAGE_NAME" '$NF == package && $2 ~ /^[0-9]+$/ { print $2; exit }')
         fi
         if [ "$PID" != "$ACTIVE_PID" ] || { [ -n "$LOGCAT_PID" ] && ! kill -0 "$LOGCAT_PID" 2>/dev/null; }; then
             stop_logcat
@@ -212,15 +235,21 @@ while true; do
     fi
 
     if [ "$HEADER_ENABLED" = true ]; then
-        read_filter_key
+        read_filter_keys
         for ((count = 0; count < 128; count++)); do
             [ -n "$LOG_FD" ] && IFS= read -r -t 0 -u "$LOG_FD" || break
-            if ! IFS= read -r -u "$LOG_FD" line; then
+            if IFS= read -r -t 0.01 -u "$LOG_FD" line; then
+                line=$LOG_FRAGMENT$line
+                LOG_FRAGMENT=""
+                if [[ "$line" == *"$FILTER"* ]]; then
+                    printf '%s\n' "${line%$'\r'}"
+                fi
+            elif [ "$?" -gt 128 ]; then
+                LOG_FRAGMENT+=$line
+                break
+            else
                 stop_logcat
                 break
-            fi
-            if [[ "$line" == *"$FILTER"* ]]; then
-                printf '%s\n' "${line%$'\r'}"
             fi
         done
     else

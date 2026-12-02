@@ -8,7 +8,7 @@ function Get-AppLabel {
     if (!(Test-Path -LiteralPath $aapt2Path -PathType Leaf)) { return 'Unknown' }
 
     $apkPaths = @(
-        foreach ($line in (& $adbPath shell pm path $PackageName 2>$null)) {
+        foreach ($line in (& $adbPath shell -n pm path $PackageName 2>$null)) {
             if ($line.StartsWith('package:')) { $line.Substring(8).Trim() }
         }
     )
@@ -46,11 +46,18 @@ function Write-DumpLogHeader {
 }
 
 function Write-FilterRow {
-    [Console]::Write("${escape}7${escape}[${terminalRows};1H${escape}[38;5;252;48;5;236m${escape}[2K${escape}[?7lFilter: $filter${escape}[0m${escape}[?7h${escape}8")
+    $visibleFilter = $filter
+    $available = $terminalColumns - 8
+    if ($available -le 0) {
+        $visibleFilter = ''
+    } elseif ($filter.Length -gt $available -and $available -gt 3) {
+        $visibleFilter = '...' + $filter.Substring($filter.Length - ($available - 3))
+    }
+    [Console]::Write("${escape}7${escape}[${terminalRows};1H${escape}[38;5;252;48;5;236m${escape}[2K${escape}[?7lFilter: $visibleFilter${escape}[0m${escape}[?7h${escape}8")
 }
 
 function Reset-DumpLogLayout {
-    [Console]::Write("${escape}[2J${escape}[2;$($terminalRows - 1)r${escape}[2;1H")
+    [Console]::Write("${escape}[2;$($terminalRows - 1)r${escape}[$($terminalRows - 1);1H")
     Write-DumpLogHeader
     Write-FilterRow
 }
@@ -98,6 +105,8 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
     if ($headerEnabled) {
         if ($PackageName) { $appLabel = Get-AppLabel }
         $terminalRows = [Console]::WindowHeight
+        $terminalColumns = [Console]::WindowWidth
+        [Console]::Write("${escape}[2J")
         Reset-DumpLogLayout
     }
 
@@ -106,9 +115,18 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
             $nextPoll = $clock.ElapsedMilliseconds + 1000
             if ($headerEnabled) {
                 $rows = [Console]::WindowHeight
+                $columns = [Console]::WindowWidth
                 if ($rows -ge 4 -and $rows -ne $terminalRows) {
+                    if ($rows -gt $terminalRows) {
+                        [Console]::Write("${escape}[${terminalRows};1H${escape}[2K")
+                    }
                     $terminalRows = $rows
+                    $terminalColumns = $columns
                     Reset-DumpLogLayout
+                } elseif ($rows -ge 4 -and $columns -ne $terminalColumns) {
+                    $terminalColumns = $columns
+                    Write-DumpLogHeader
+                    Write-FilterRow
                 }
             }
 
@@ -128,7 +146,7 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
             $appPid = ''
             if ($PackageName) {
                 $processPattern = '^\s*\S+\s+(\d+)\s+.*\s' + [regex]::Escape($PackageName) + '\s*$'
-                foreach ($line in (& $adbPath shell ps -A)) {
+                foreach ($line in (& $adbPath shell -n ps -A)) {
                     if ($line -cmatch $processPattern) {
                         $appPid = $Matches[1]
                         break
@@ -171,9 +189,11 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
                     $startInfo.FileName = $adbPath
                     $startInfo.Arguments = "logcat --pid=$appPid"
                     $startInfo.UseShellExecute = $false
+                    $startInfo.RedirectStandardInput = $true
                     $startInfo.RedirectStandardOutput = $true
                     $startInfo.StandardOutputEncoding = [Text.Encoding]::UTF8
                     $logcat = [Diagnostics.Process]::Start($startInfo)
+                    $logcat.StandardInput.Close()
                     $logLine = $logcat.StandardOutput.ReadLineAsync()
                 } else {
                     $logcat = Start-Process -FilePath $adbPath -ArgumentList @('logcat', "--pid=$appPid") -NoNewWindow -PassThru
@@ -217,7 +237,7 @@ public static extern bool SetConsoleMode(System.IntPtr handle, uint mode);
         $logcat.Dispose()
     }
     if ($headerEnabled) {
-        [Console]::Write("${escape}[r${escape}[?7h`r`n")
+        [Console]::Write("${escape}[r${escape}[?7h${escape}[${terminalRows};1H${escape}[2K")
         [void][DumpLog.ConsoleMode]::SetConsoleMode($outputHandle, $originalMode)
     }
 }
