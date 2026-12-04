@@ -25,9 +25,10 @@ MODE_HELP = {
     ),
     "-f": ("-f [目录]", "  -f          打开目录，默认使用当前目录"),
     "-g": (
-        "-g [-n] <包名>",
+        "-g [-n] [--google-ads] <包名>",
         "  -g          打开 Google Play 应用详情页",
         "  -n          与 -g 搭配，附加非自然安装引荐参数",
+        "  --google-ads 与 -g 搭配，在安装引荐参数中附加测试 gclid",
     ),
     "-m": ("-m <包名>", "  -m          通过 market:// 打开应用详情页"),
 }
@@ -52,21 +53,23 @@ def open_folder(args):
     print(f"[Logging...] 打开文件路径 : [{path}]")
     os.startfile(path)
 
-def open_google_play(args):
+def open_google_play(args, google_ads=False):
     if len(args) > 0:
         package_name = args[0]
-        open_google_play_adb(package_name, OPEN_NON_ORGANIC)
+        open_google_play_adb(package_name, OPEN_NON_ORGANIC, google_ads=google_ads)
     else:
         print_help("-g", file=sys.stderr)
-def open_google_play_adb(pkgname, nonOrganic):
+def open_google_play_adb(pkgname, nonOrganic, google_ads=False):
     if pkgname != None and len(pkgname) > 0:
-        if nonOrganic:
+        if nonOrganic or google_ads:
             utm_source = "local"
             utm_medium = "cpc"
             utm_term = "shoes"
             utm_content = "logolink"
             utm_campaign = "spring_sale"
             referrer_source = f"referrer=utm_source%3D{utm_source}%26utm_medium%3D{utm_medium}%26utm_term%3D{utm_term}%26utm_content%3D{utm_content}%26utm_campaign%3D{utm_campaign}%26"
+            if google_ads:
+                referrer_source += "gclid%3Dtest-gclid"
             referrer = urllib.parse.quote(referrer_source)
             url=f"https://play.app.goo.gl/?link=https://play.google.com/store/apps/details?id={pkgname}%26{referrer}"
             print(f"[Logging...] 安装引荐网址 : {url}")
@@ -197,11 +200,12 @@ def open_deep_link(args, ad_id, direct=False):
 
 
 if __name__ == "__main__":
-    opts, args = getopt.getopt(sys.argv[1:], "hdfgnm", ["help", "adid=", "deeplink"])
+    opts, args = getopt.getopt(sys.argv[1:], "hdfgnm", ["help", "adid=", "deeplink", "google-ads"])
     ad_id = None
     direct_deep_link = False
     explicit_deep_link = False
     show_help = False
+    google_ads = False
     for op, value in opts:
         if op in ("-h", "--help"):
             show_help = True
@@ -211,6 +215,8 @@ if __name__ == "__main__":
             direct_deep_link = True
         elif op == "--adid":
             ad_id = value
+        elif op == "--google-ads":
+            google_ads = True
         elif (op == "-f"):
             OPEN_FOLDER = True
         elif (op == '-g'):
@@ -238,6 +244,6 @@ if __name__ == "__main__":
     elif mode == "-m":
         open_market(args)
     elif mode == "-g":
-        open_google_play(args)
+        open_google_play(args, google_ads=google_ads)
     else:
         sys.exit(open_deep_link(args, ad_id, direct=direct_deep_link))

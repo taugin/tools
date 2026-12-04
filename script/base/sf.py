@@ -1098,7 +1098,21 @@ def open_non_organic(args):
             Log.out(f"[Logging...] 安卓应用名称 : {apk_info.get('apklabel')}")
             Log.out(f"[Logging...] 安卓应用包名 : {pkgname}")
             Log.out(f"[Logging...] 安卓应用版本 : {apk_info.get('vername')}({apk_info.get('vercode')})")
-            open.open_google_play_adb(pkgname, True)
+            Log.out("请选择GP归因方式")
+            Log.out("  1. 普通GP归因(默认)")
+            Log.out("  2. Google Ads 归因")
+            Log.out("  0. 取消")
+            while True:
+                try:
+                    choice = input("请输入选项 [1/2/0]：").strip()
+                except (EOFError, KeyboardInterrupt):
+                    return
+                if choice == "0":
+                    return
+                if choice in ("", "1", "2"):
+                    open.open_google_play_adb(pkgname, True, google_ads=(choice == "2"))
+                    return
+                Log.out("无效选项，请输入 1、2 或 0。")
         else:
             Log.out("[Logging...] 不是APK/AAB/XAPK文件")
     else:
