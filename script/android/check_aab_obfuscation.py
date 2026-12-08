@@ -3,7 +3,7 @@
 """检查 Android App Bundle 中 DEX 标识符的混淆占比。
 
 该脚本不依赖 androguard、Android SDK 或 Java，直接读取 AAB 中的 DEX 表。
-结果是基于标识符名称的静态估算值，不等同于 Google Play 内部指标。
+优先读取有效的 R8 构建元数据，回退结果作为本地估算。
 """
 import sys as _pathSys
 from pathlib import Path as _Path
@@ -26,29 +26,29 @@ from pathlib import Path
 
 OBFUSCATED_NAME = re.compile(r"^[A-Za-z_$][A-Za-z0-9_$]*$")
 JAVA_KEYWORDS = {
-    "a", "i", "j", "k", "v", "x", "y", "z", "id", "in", "is", "to",
+    "id", "in", "is", "to",
     "get", "set", "run", "main", "ok", "on", "of", "do", "io",
 }
 R8_JSON_PATH = "BUNDLE-METADATA/com.android.tools/r8.json"
+MODULE_DEX_ENTRY = re.compile(r"[^/]+/dex/classes(?:[0-9]+)?\.dex")
+R8_MIN_PATCH = {(8, 10): 33, (8, 11): 23, (8, 12): 19, (8, 13): 4}
 MAPPING_PATH = "BUNDLE-METADATA/com.android.tools.build.obfuscation/proguard.map"
 CHINA_TIMEZONE = timezone(timedelta(hours=8))
 
 
-def read_u8(data, offset):
-    return data[offset], offset + 1
-
-
 def read_uleb128(data, offset):
     value = 0
-    shift = 0
-    while True:
-        byte, offset = read_u8(data, offset)
+    for shift in range(0, 35, 7):
+        if offset >= len(data):
+            break
+        byte = data[offset]
+        offset += 1
+        if shift == 28 and byte > 0x0F:
+            break
         value |= (byte & 0x7F) << shift
         if byte & 0x80 == 0:
             return value, offset
-        shift += 7
-        if shift > 35:
-            raise ValueError("DEX 中发现无效的 ULEB128")
+    raise ValueError("DEX 中发现无效的 ULEB128")
 
 
 def u32(data, offset):
@@ -75,6 +75,14 @@ def descriptor_to_class_name(descriptor):
     if descriptor.startswith("L") and descriptor.endswith(";"):
         return descriptor[1:-1].replace("/", ".")
     return descriptor
+
+
+def is_minified_class(item):
+    """按 AndroidX AAB 分析器的类名和包名长度规则估算。"""
+    package_name, _, class_name = item["owner"].rpartition(".")
+    return len(class_name) <= 2 or (
+        len(class_name) <= 3 and all(len(part) <= 2 for part in package_name.split("."))
+    )
 
 
 def parse_dex(data, dex_name):
@@ -106,30 +114,39 @@ def parse_dex(data, dex_name):
         offset = method_offset + i * 8
         methods.append((u16(data, offset), u16(data, offset + 2), u32(data, offset + 4)))
 
-    classes = []
-    class_indexes = set()
+    symbols = {"class": [], "method": [], "field": []}
     for i in range(class_count):
         offset = class_offset + i * 32
         class_idx, class_data_offset = u32(data, offset), u32(data, offset + 24)
-        class_indexes.add(class_idx)
-        classes.append(type_strings[class_idx])
-
-    symbols = {"class": [], "method": [], "field": []}
-    for class_descriptor in classes:
-        class_name = descriptor_to_class_name(class_descriptor).split(".")[-1]
-        symbols["class"].append({"name": class_name, "descriptor": class_descriptor})
-
-    # method_ids/field_ids 中的名称比 class_data 更完整，包含没有 code 的引用。
-    for class_idx, _, name_idx in methods:
-        symbols["method"].append({
-            "name": strings[name_idx],
-            "owner": descriptor_to_class_name(type_strings[class_idx]),
+        descriptor = type_strings[class_idx]
+        owner = descriptor_to_class_name(descriptor)
+        symbols["class"].append({
+            "name": owner.rsplit(".", 1)[-1], "descriptor": descriptor, "owner": owner,
         })
-    for class_idx, name_idx in fields:
-        symbols["field"].append({
-            "name": strings[name_idx],
-            "owner": descriptor_to_class_name(type_strings[class_idx]),
-        })
+        if not class_data_offset:
+            continue
+
+        # 四个成员列表各自从零累加索引，只统计实际定义。
+        offset = class_data_offset
+        counts = []
+        for _ in range(4):
+            count, offset = read_uleb128(data, offset)
+            counts.append(count)
+        for count, category in zip(counts, ("field", "field", "method", "method")):
+            member_ids = fields if category == "field" else methods
+            member_index = 0
+            for _ in range(count):
+                delta, offset = read_uleb128(data, offset)
+                member_index += delta
+                _, offset = read_uleb128(data, offset)  # 访问标志
+                if category == "method":
+                    _, offset = read_uleb128(data, offset)  # 代码偏移
+                entry = member_ids[member_index]
+                if entry[0] != class_idx:
+                    raise ValueError("DEX 成员定义的所属类不匹配")
+                name = strings[entry[-1]]
+                if name not in ("<init>", "<clinit>"):
+                    symbols[category].append({"name": name, "owner": owner})
 
     return {
         "name": dex_name,
@@ -150,14 +167,20 @@ def calculate_stats(dex_reports, excluded_prefixes):
                 owner = item.get("owner", item.get("descriptor", ""))
                 if any(owner.startswith(prefix) for prefix in excluded_prefixes):
                     continue
+                if category == "class" and "$" in item["descriptor"]:
+                    continue
                 totals[category] += 1
-                if is_obfuscated_name(item["name"]):
+                is_obfuscated = (
+                    is_minified_class(item) if category == "class"
+                    else is_obfuscated_name(item["name"])
+                )
+                if is_obfuscated:
                     obfuscated[category] += 1
                     if len(examples[category]) < 20:
                         examples[category].append(item["name"])
 
-    total = sum(totals.values())
-    obfuscated_total = sum(obfuscated.values())
+    total = totals["class"]
+    obfuscated_total = obfuscated["class"]
     categories = {}
     for category in ("class", "method", "field"):
         count = totals[category]
@@ -170,105 +193,70 @@ def calculate_stats(dex_reports, excluded_prefixes):
     return {
         "total_symbols": total,
         "obfuscated_symbols": obfuscated_total,
-        "obfuscation_percentage": round(obfuscated_total * 100.0 / total, 2) if total else 0.0,
+        "obfuscation_percentage": obfuscated_total * 100.0 / total if total else 0.0,
         "categories": categories,
         "examples": examples,
     }
 
 
-def find_nested_value(value, key):
-    """从 R8 元数据中读取字段，兼容不同 R8 版本的 JSON 结构。"""
-    if isinstance(value, dict):
-        if key in value:
-            return value[key]
-        for child in value.values():
-            result = find_nested_value(child, key)
-            if result is not None:
-                return result
-    elif isinstance(value, list):
-        for child in value:
-            result = find_nested_value(child, key)
-            if result is not None:
-                return result
-    return None
+def read_disabled_percentage(stats, key):
+    value = stats.get(key)
+    if type(value) not in (int, float) or not 0 <= value <= 100:
+        return None
+    return value
 
 
-def read_r8_metadata(bundle):
-    """读取 Google Play 使用的 R8 构建元数据。"""
+def read_r8_metadata(bundle, bundle_checksums):
+    """验证 R8 版本、统计字段和 DEX SHA-256。"""
     try:
         raw = bundle.read(R8_JSON_PATH)
     except KeyError:
         return None
-    metadata = json.loads(raw.decode("utf-8-sig"))
-    no_obfuscation = find_nested_value(metadata, "noObfuscationPercentage")
-    if no_obfuscation is None:
-        return None
-    raw_no_obfuscation = no_obfuscation
-    if isinstance(no_obfuscation, str):
-        no_obfuscation = no_obfuscation.strip().rstrip("%")
+
     try:
-        no_obfuscation = float(no_obfuscation)
-    except (TypeError, ValueError):
-        return {
-            "source": R8_JSON_PATH,
-            "source_type": "google_play_r8_metadata_invalid",
-            "valid": False,
-            "error": "noObfuscationPercentage 不是数字：{}".format(raw_no_obfuscation),
-            "raw_no_obfuscation_percentage": raw_no_obfuscation,
-        }
-    if no_obfuscation < 0:
-        return {
-            "source": R8_JSON_PATH,
-            "source_type": "google_play_r8_metadata_invalid",
-            "valid": False,
-            "error": "noObfuscationPercentage 不能为负数：{}".format(raw_no_obfuscation),
-            "raw_no_obfuscation_percentage": raw_no_obfuscation,
-        }
-    # 不同 R8 版本可能输出比例、百分数或百分数的整数放大值。
-    if 0 <= no_obfuscation <= 1:
-        no_obfuscation *= 100
-    elif 100 < no_obfuscation <= 10000:
-        no_obfuscation /= 100
-    if not 0 <= no_obfuscation <= 100:
-        return {
-            "source": R8_JSON_PATH,
-            "source_type": "google_play_r8_metadata_invalid",
-            "valid": False,
-            "error": "noObfuscationPercentage 超出范围：{}".format(raw_no_obfuscation),
-            "raw_no_obfuscation_percentage": raw_no_obfuscation,
-        }
-    metadata_dex_checksums = {
-        item.get("checksum")
-        for item in metadata.get("dexFiles", [])
-        if isinstance(item, dict) and item.get("checksum")
-    }
-    bundle_dex_checksums = {
-        hashlib.sha256(bundle.read(name)).hexdigest()
-        for name in bundle.namelist()
-        if re.match(r"(?:[^/]+/)*classes(?:\d+)?\.dex$", name)
-    }
-    checksum_match = (
-        bool(metadata_dex_checksums)
-        and metadata_dex_checksums == bundle_dex_checksums
-    )
+        metadata = json.loads(raw.decode("utf-8-sig"))
+        if not isinstance(metadata, dict):
+            raise ValueError("r8.json 根节点应为对象")
+
+        version = metadata.get("version")
+        match = re.fullmatch(r"([0-9]+)\.([0-9]+)\.([0-9]+)(?:[-+].*)?", str(version))
+        if not match:
+            raise ValueError("无法识别 R8 版本 {}".format(version))
+        major, minor, patch = map(int, match.groups())
+        if (major, minor) < (8, 10) or patch < R8_MIN_PATCH.get((major, minor), 0):
+            raise ValueError("R8 {} 的统计可能溢出".format(version))
+
+        stats = metadata.get("stats")
+        if not isinstance(stats, dict):
+            raise ValueError("缺少 stats 对象")
+        no_obfuscation = read_disabled_percentage(stats, "noObfuscationPercentage")
+        if no_obfuscation is None:
+            raise ValueError("noObfuscationPercentage 应为 0 到 100 的数值")
+
+        dex_files = metadata.get("dexFiles")
+        if not isinstance(dex_files, list) or not dex_files:
+            raise ValueError("缺少 dexFiles 列表")
+        metadata_checksums = Counter()
+        for item in dex_files:
+            checksum = item.get("checksum") if isinstance(item, dict) else None
+            if not isinstance(checksum, str) or not re.fullmatch(r"[0-9a-fA-F]{64}", checksum):
+                raise ValueError("dexFiles 包含无效的 SHA-256")
+            metadata_checksums[checksum.lower()] += 1
+        if metadata_checksums != bundle_checksums:
+            raise ValueError("DEX SHA-256 与 AAB 实际 DEX 不匹配")
+    except ValueError as exc:
+        return {"valid": False, "error": str(exc)}
+
+    no_optimization = read_disabled_percentage(stats, "noOptimizationPercentage")
+    no_shrinking = read_disabled_percentage(stats, "noShrinkingPercentage")
     return {
-        "source": R8_JSON_PATH,
         "source_type": "google_play_r8_metadata",
-        "valid": checksum_match,
-        "error": None if checksum_match else (
-            "r8.json 中的 DEX SHA-256 与 AAB 实际 DEX 不匹配，"
-            "Google Play 可能会忽略该元数据并使用回退检测"
-        ),
-        "obfuscation_percentage": round(100.0 - no_obfuscation, 2),
-        "no_obfuscation_percentage": round(no_obfuscation, 2),
-        "raw_no_obfuscation_percentage": raw_no_obfuscation,
-        "normalization": "negative value converted to absolute value"
-        if isinstance(raw_no_obfuscation, (int, float)) and raw_no_obfuscation < 0
-        else None,
-        "r8_dex_checksum_match": checksum_match,
-        "r8_dex_count": len(metadata_dex_checksums),
-        "bundle_dex_count": len(bundle_dex_checksums),
-        "metadata": metadata,
+        "valid": True,
+        "obfuscation_percentage": 100 - no_obfuscation,
+        "no_obfuscation_percentage": no_obfuscation,
+        "optimization_percentage": None if no_optimization is None else 100 - no_optimization,
+        "shrinking_percentage": None if no_shrinking is None else 100 - no_shrinking,
+        "bundle_dex_count": sum(bundle_checksums.values()),
     }
 
 
@@ -294,31 +282,31 @@ def read_mapping_stats(bundle, dex_reports):
         match = member_line.match(line)
         if match:
             member_total += 1
-            original = match.group(1).rsplit(" ", 1)[-1]
+            original = match.group(1).rsplit(" ", 1)[-1].split("(", 1)[0].rsplit(".", 1)[-1]
             member_obfuscated += int(original != match.group(2).split("(", 1)[0])
     dex_classes = []
     for dex in dex_reports:
         for item in dex["symbols"]["class"]:
             class_name = descriptor_to_class_name(item["descriptor"])
             # 官方 AAB 分析器只统计 DEX 顶层类，不重复统计内部类。
-            if "$" not in class_name.rsplit(".", 1)[-1]:
+            if "$" not in item["descriptor"]:
                 dex_classes.append(class_name)
     dex_classes = sorted(set(dex_classes))
     class_total = len(dex_classes)
-    class_obfuscated = sum(
-        1 for class_name in dex_classes
-        if class_name in class_mapping and class_mapping[class_name]["obfuscated"]
-    )
+    matched_classes = [class_mapping[name] for name in dex_classes if name in class_mapping]
+    if not matched_classes:
+        return None
+    class_obfuscated = sum(item["obfuscated"] for item in matched_classes)
     return {
         "source": MAPPING_PATH,
         "source_type": "proguard_mapping_estimate",
-        "obfuscation_percentage": round(class_obfuscated * 100.0 / class_total, 2) if class_total else 0.0,
+        "obfuscation_percentage": class_obfuscated * 100.0 / class_total,
         "categories": {
             "class": {"total": class_total, "obfuscated": class_obfuscated,
-                       "percentage": round(class_obfuscated * 100.0 / class_total, 2) if class_total else 0.0},
+                       "percentage": class_obfuscated * 100.0 / class_total if class_total else 0.0},
         },
         "mapping_classes": len(class_mapping),
-        "mapping_classes_found_in_dex": class_obfuscated,
+        "mapping_classes_found_in_dex": len(matched_classes),
         "member_diagnostic": {
             "total": member_total,
             "obfuscated": member_obfuscated,
@@ -415,20 +403,33 @@ def main():
     parser.add_argument("aab", type=Path, help="待检测的 .aab 文件")
     parser.add_argument("--threshold", type=float, default=25.0, help="阈值百分比，默认 25")
     parser.add_argument("--exclude-prefix", action="append", default=[],
-                        help="排除指定类名前缀，可重复传入，例如 --exclude-prefix com.google.")
+                        help="仅对 DEX 名称估算排除类名前缀，可重复传入，例如 --exclude-prefix com.google.")
     args = parser.parse_args()
+    if not 0 <= args.threshold <= 100:
+        parser.error("--threshold 必须在 0 到 100 之间")
     if not args.aab.is_file():
         parser.error("AAB 文件不存在：{}".format(args.aab))
     try:
         with zipfile.ZipFile(PathCompat.fsPath(args.aab)) as bundle:
-            dex_names = sorted(name for name in bundle.namelist()
-                               if re.match(r"(?:[^/]+/)*classes(?:\d+)?\.dex$", name))
-            if not dex_names:
-                raise ValueError("AAB 中未找到 classes*.dex")
-            dex_reports = [parse_dex(bundle.read(name), name) for name in dex_names]
-            metadata_stats = read_r8_metadata(bundle)
+            dex_entries = sorted(
+                (entry for entry in bundle.infolist() if entry.filename.endswith(".dex")),
+                key=lambda entry: entry.filename,
+            )
+            if not dex_entries:
+                raise ValueError("AAB 中未找到 .dex 条目")
+            if len({entry.filename for entry in dex_entries}) != len(dex_entries):
+                raise ValueError("AAB 包含同名 DEX 条目")
+            dex_reports = []
+            dex_checksums = Counter()
+            for entry in dex_entries:
+                data = bundle.read(entry)
+                dex_reports.append(parse_dex(data, entry.filename))
+                # 资源目录中的独立 DEX 计入报告，但不属于本次 R8 编译输出。
+                if MODULE_DEX_ENTRY.fullmatch(entry.filename):
+                    dex_checksums[hashlib.sha256(data).hexdigest()] += 1
+            metadata_stats = read_r8_metadata(bundle, dex_checksums)
             mapping_stats = read_mapping_stats(bundle, dex_reports)
-    except (OSError, zipfile.BadZipFile, KeyError, ValueError, struct.error) as exc:
+    except (OSError, zipfile.BadZipFile, KeyError, IndexError, ValueError, struct.error) as exc:
         print("检测失败：{}".format(exc), file=sys.stderr)
         return 2
 
@@ -452,7 +453,7 @@ def main():
         source = "AAB 内 proguard.map（本地映射估算，非 Google Play 精确值）"
     else:
         statistics = heuristic_stats
-        source = "DEX 名称启发式（无法获得 Google Play 元数据）"
+        source = "DEX 顶层类名称启发式（无法获得 Google Play 元数据）"
 
     detection_results = []
     if valid_r8_stats:
@@ -470,7 +471,7 @@ def main():
             "selected": not valid_r8_stats,
         })
     detection_results.append({
-        "name": "DEX 名称启发式",
+        "name": "DEX 顶层类名称启发式",
         "source_type": "dex_heuristic",
         "obfuscation_percentage": heuristic_stats["obfuscation_percentage"],
         "selected": not valid_r8_stats and not mapping_stats,
@@ -489,8 +490,12 @@ def main():
         "statistics": statistics,
     }
     print("AAB：{}".format(args.aab))
-    print("总体混淆占比：{:.2f}%（阈值 {:.2f}%）".format(
-        report["statistics"]["obfuscation_percentage"], args.threshold))
+    percentage = statistics["obfuscation_percentage"]
+    passed = percentage >= args.threshold
+    print("DEX 解压后总大小：{} 字节".format(sum(entry.file_size for entry in dex_entries)))
+    print("总体混淆占比：{:.4f}%（阈值 {:.4f}%，{}）".format(
+        percentage, args.threshold, "达到阈值" if passed else "低于阈值"))
+    print("退出码依据本地混淆阈值。Play 的 DEX 大小适用范围及其他指标需单独核对。")
     print("")
     print("报告信息")
     print("文件：{}".format(report["input"]))
@@ -505,9 +510,13 @@ def main():
         print("  警告：r8.json 无效，未按 Google Play 官方元数据采用：{}".format(
             report["r8_metadata_error"]))
     if valid_r8_stats:
-        print("  r8.json DEX 校验：{}（元数据 {} 个，AAB {} 个）".format(
-            "匹配" if metadata_stats["r8_dex_checksum_match"] else "不匹配",
-            metadata_stats["r8_dex_count"], metadata_stats["bundle_dex_count"]))
+        print("  r8.json DEX 校验：匹配（{} 个 DEX）".format(metadata_stats["bundle_dex_count"]))
+        r8_metrics = []
+        for metric in ("shrinking", "optimization", "obfuscation"):
+            value = metadata_stats[metric + "_percentage"]
+            formatted_value = "无数据" if value is None else "{:.2f}%".format(value)
+            r8_metrics.append("{}={}".format(metric, formatted_value))
+        print("  Stats: {}".format(", ".join(r8_metrics)))
     print("")
     print("多方式检测结果")
     detection_rows = []
@@ -526,7 +535,9 @@ def main():
         if value.get("percentage") is None:
             category_rows.append([category, "-", "-", "-", "无明细"])
         else:
-            status = "通过" if value["percentage"] >= args.threshold else "低于阈值"
+            status = "诊断"
+            if category == "class":
+                status = "通过" if value["percentage"] >= args.threshold else "低于阈值"
             category_rows.append([
                 category,
                 value["total"],
@@ -536,7 +547,7 @@ def main():
             ])
     print_table(["类别", "总数", "疑似混淆", "占比", "结果"], category_rows,
                 ["left", "right", "right", "right", "left"])
-    return 0
+    return 0 if passed else 1
 
 
 if __name__ == "__main__":
